@@ -235,6 +235,7 @@ impl OpenOptions {
             Gdbm::open(f, self, writable)
         }?;
         db.path = Some(path.as_ref().to_path_buf());
+        db.locked = self.lock;
         Ok(db)
     }
 

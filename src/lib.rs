@@ -235,6 +235,8 @@ pub struct Gdbm {
     read_write: Option<WriteMode>,
     // None for temporary databases
     pub(crate) path: Option<std::path::PathBuf>,
+    // whether the database file is locked
+    pub(crate) locked: bool,
 }
 
 /// Summary of a consistent database, returned by [`Gdbm::verify`].
@@ -334,6 +336,7 @@ impl Gdbm {
             bucket_cache: RefCell::new(bucket_cache),
             char_sign: Cell::new(open_options.char_sign),
             path: None,
+            locked: false,
             read_write: writable.then_some(WriteMode {
                 sync: open_options.sync,
                 state: WriteState::Clean,
@@ -1178,6 +1181,7 @@ impl Gdbm {
             bucket_cache: RefCell::new(bucket_cache),
             char_sign: Cell::new(open_options.char_sign),
             path: None,
+            locked: false,
             read_write: Some(WriteMode {
                 sync: open_options.sync,
                 state: WriteState::Dirty,
@@ -2006,8 +2010,16 @@ impl Gdbm {
     /// Compact the database.
     ///
     /// This is an expensive operation that involves creating a new database file with all entries
-    /// from `self` and then copying the new database file over the current one. As a worst case,
-    /// this operation requires free disk space equal to the size of the current database file.
+    /// from `self` and then replacing the current one with it. As a worst case, this operation
+    /// requires free disk space equal to the size of the current database file.
+    ///
+    /// Like C GDBM's `gdbm_reorganize`, the new database is written to a temporary file beside
+    /// the original, flushed to storage, given the original's owner and permissions and renamed
+    /// over it, so that a crash leaves either the old or the new database. Note that this
+    /// replaces a symbolic link at the database's path with the file, and leaves other hard
+    /// links referring to the old contents. Where that is not possible (a temporary database,
+    /// a directory that cannot be written, an owner that cannot be kept), the new database is
+    /// instead copied over the original in place and flushed, which a crash can interrupt.
     ///
     /// # Examples
     /// ```
@@ -2027,32 +2039,144 @@ impl Gdbm {
     /// Fails if the database is read-only, or cannot be read or rebuilt.
     pub fn compact(&mut self) -> Result<()> {
         self.check_writable()?;
-        let mut tmpdb = self.new_like()?;
+        let (mut tmpdb, temp_path) = self.new_like()?;
         self.iter::<Vec<u8>, Vec<u8>>().try_for_each(|entry| {
             let (key, value) = entry?;
             tmpdb.insert(&key, &value).map(|_| ())
         })?;
-        self.replace_with(tmpdb)
+        self.replace_with(tmpdb, temp_path)
     }
 
-    // An empty temporary database with the same format as self.
-    fn new_like(&self) -> Result<Gdbm> {
+    // An empty temporary database with the same format as self, to be filled and passed to
+    // replace_with(). Like C GDBM's gdbm_recover, its file is created beside the database
+    // (`<name>.XXXXXX`) so that it can be renamed over it; the returned TempPath removes the
+    // file again unless that happens. If no such file can be created, or the database has no
+    // path, the file is anonymous and there is no TempPath.
+    fn new_like(&self) -> Result<(Gdbm, Option<tempfile::TempPath>)> {
         let char_sign = self.resolve_char_sign(None);
         let magic = self.magic();
-        let mut tmpdb = OpenOptions::new()
+        let mut options = OpenOptions::new();
+        options
             .char_sign(char_sign)
             .layout(self.layout())
             .endian(magic.endian())
             .numsync(magic.is_numsync())
-            .block_size(BlockSize::Exactly(self.header.block_sz))
-            .tempfile()?;
+            .block_size(BlockSize::Exactly(self.header.block_sz));
+
+        let named = self.path.as_deref().and_then(|path| {
+            let dir = path
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new("."));
+            let mut prefix = path.file_name()?.to_os_string();
+            prefix.push(".");
+            tempfile::Builder::new()
+                .prefix(&prefix)
+                .tempfile_in(dir)
+                .ok()
+        });
+        let (f, temp_path) = match named {
+            Some(named) => {
+                let (f, temp_path) = named.into_parts();
+                (f, Some(temp_path))
+            }
+            None => (tempfile::tempfile()?, None),
+        };
+
+        let mut tmpdb = Gdbm::create(f, &options)?;
         tmpdb.header.numsync = self.header.numsync;
-        Ok(tmpdb)
+        Ok((tmpdb, temp_path))
     }
 
-    // Replace the contents of self with those of tmpdb.
-    fn replace_with(&mut self, mut tmpdb: Gdbm) -> Result<()> {
+    // Replace the contents of self with those of tmpdb, which new_like() created along with
+    // temp_path.
+    fn replace_with(
+        &mut self,
+        mut tmpdb: Gdbm,
+        temp_path: Option<tempfile::TempPath>,
+    ) -> Result<()> {
+        // write out the new database and flush it to storage before it replaces the old one
         tmpdb.sync()?;
+        tmpdb.f.sync_all()?;
+
+        match (temp_path, self.path.clone()) {
+            (Some(temp_path), Some(path)) if self.adopt_metadata(&tmpdb.f)? => {
+                match temp_path.persist(&path) {
+                    Ok(()) => self.become_renamed(tmpdb, &path),
+                    // could not rename (the temporary file is removed when the error is dropped)
+                    Err(_) => self.overwrite_with(&mut tmpdb),
+                }
+            }
+            _ => self.overwrite_with(&mut tmpdb),
+        }
+    }
+
+    // Give new_file, which is to be renamed over the database file, the database file's
+    // permissions, owner and lock (port of C GDBM's gdbm_copy_meta). Returns false if the owner
+    // cannot be kept, in which case the database must be overwritten in place instead.
+    fn adopt_metadata(&self, new_file: &File) -> Result<bool> {
+        let metadata = self.f.metadata()?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let new_metadata = new_file.metadata()?;
+            if (new_metadata.uid(), new_metadata.gid()) != (metadata.uid(), metadata.gid())
+                && std::os::unix::fs::fchown(new_file, Some(metadata.uid()), Some(metadata.gid()))
+                    .is_err()
+            {
+                return Ok(false);
+            }
+        }
+        new_file.set_permissions(metadata.permissions())?;
+
+        // Lock the new file before it becomes visible under the database's name. Nobody else
+        // can hold a lock on a file this process just created under a unique name.
+        if self.locked {
+            new_file.try_lock().map_err(|e| match e {
+                std::fs::TryLockError::Error(e) => Error::Io(e),
+                std::fs::TryLockError::WouldBlock => Error::Locked,
+            })?;
+        }
+
+        Ok(true)
+    }
+
+    // tmpdb's file has been renamed over the database file at path: take over its file and
+    // contents (port of the end of C GDBM's _gdbm_finish_transfer).
+    fn become_renamed(&mut self, mut tmpdb: Gdbm, path: &std::path::Path) -> Result<()> {
+        std::mem::swap(&mut self.f, &mut tmpdb.f);
+        std::mem::swap(&mut self.header, &mut tmpdb.header);
+        std::mem::swap(&mut self.dir, &mut tmpdb.dir);
+        let cachesize = self.bucket_cache.get_mut().cachesize;
+        self.bucket_cache = RefCell::new(BucketCache::new(cachesize, None));
+        self.rw().state = WriteState::Clean;
+
+        // tmpdb now holds the old, unlinked file: close it (releasing its lock) without
+        // writing anything to it
+        tmpdb.read_write = None;
+        drop(tmpdb);
+
+        // Best effort: make the rename itself durable. (C GDBM does not.)
+        #[cfg(unix)]
+        if let Some(dir) = path.parent() {
+            let dir = if dir.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                dir
+            };
+            if let Ok(dir) = File::open(dir) {
+                let _ = dir.sync_all();
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+
+        Ok(())
+    }
+
+    // Copy tmpdb's file over the database file in place, for when it cannot be renamed over it.
+    fn overwrite_with(&mut self, tmpdb: &mut Gdbm) -> Result<()> {
         tmpdb.f.seek(SeekFrom::Start(0))?;
 
         // Until the new contents are copied and reloaded, the in-memory header, directory and
@@ -2062,6 +2186,7 @@ impl Gdbm {
         self.f.seek(SeekFrom::Start(0))?;
         std::io::copy(&mut tmpdb.f, &mut self.f)?;
         self.f.set_len(tmpdb.header.next_block)?;
+        self.f.sync_all()?;
 
         self.f.seek(SeekFrom::Start(0))?;
         self.header = Header::from_reader(tmpdb.header.next_block, &mut self.f)?;
@@ -2081,7 +2206,8 @@ impl Gdbm {
 
     /// Rebuild the database from whatever records can still be read, like C GDBM's
     /// `gdbm_recover`. Unreadable buckets and records are skipped and counted. With `backup`, the
-    /// database file is first copied to an unused `<path>.bak`, `<path>.bak.1`, ... file.
+    /// database file is first copied to an unused `<path>.bak`, `<path>.bak.1`, ... file. The
+    /// rebuilt database replaces the original as described for [`compact`](Gdbm::compact).
     ///
     /// This also clears the [`Error::Inconsistent`] state left by a failed write.
     ///
@@ -2096,7 +2222,7 @@ impl Gdbm {
             report.backup = Some(self.backup()?);
         }
 
-        let mut tmpdb = self.new_like()?;
+        let (mut tmpdb, temp_path) = self.new_like()?;
         let mut seen = std::collections::HashSet::new();
         for index in 0..self.dir.dir.len() {
             if !seen.insert(self.dir.dir[index]) {
@@ -2133,7 +2259,7 @@ impl Gdbm {
             }
         }
 
-        self.replace_with(tmpdb)?;
+        self.replace_with(tmpdb, temp_path)?;
         Ok(report)
     }
 

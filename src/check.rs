@@ -641,19 +641,19 @@ fn churn_every_format() {
 fn failed_replace_leaves_database_inconsistent() {
     use std::io::Write;
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("test.db");
-    let mut db = create(&path);
+    // a database without a path is replaced by copying over it in place
+    let mut db = OpenOptions::new().tempfile().unwrap();
     db.insert("key", "value").unwrap();
 
     // a rebuilt database whose file has a bad magic number, so reloading it fails after the copy
-    let mut tmpdb = db.new_like().unwrap();
+    let (mut tmpdb, temp_path) = db.new_like().unwrap();
+    assert!(temp_path.is_none());
     tmpdb.sync().unwrap();
     let mut f = &tmpdb.f;
     f.seek(SeekFrom::Start(0)).unwrap();
     f.write_all(b"XXXX").unwrap();
 
-    assert!(db.replace_with(tmpdb).is_err());
+    assert!(db.replace_with(tmpdb, temp_path).is_err());
     assert!(matches!(
         db.insert("other", "x"),
         Err(crate::Error::Inconsistent)
