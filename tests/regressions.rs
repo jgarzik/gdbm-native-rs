@@ -448,6 +448,19 @@ fn recover_after_failed_update_salvages_the_file() {
     );
     assert!(db.needs_recovery());
 
+    // Bug: until recovered, the handle served reads from that half-updated state. Like C GDBM
+    // it now refuses them.
+    assert!(matches!(
+        db.get::<_, String>("other"),
+        Err(Error::Inconsistent)
+    ));
+    assert!(matches!(db.len(), Err(Error::Inconsistent)));
+    assert!(matches!(
+        db.keys::<String>().collect::<Vec<_>>().as_slice(),
+        [Err(Error::Inconsistent)]
+    ));
+    assert!(matches!(db.compact(), Err(Error::Inconsistent)));
+
     let report = db.recover(false).unwrap();
     assert_eq!(report.recovered_keys, 2);
     assert!(!db.needs_recovery());

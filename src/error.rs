@@ -21,7 +21,7 @@ pub enum Error {
         maximum: u64,
     },
     /// The database may be inconsistent: an earlier write failed part way, or the database was
-    /// not closed properly after an interrupted one. Writes are disabled until
+    /// not closed properly after an interrupted one. Reads and writes are refused until
     /// [`Gdbm::recover`](crate::Gdbm::recover) rebuilds it; see
     /// [`Gdbm::needs_recovery`](crate::Gdbm::needs_recovery).
     Inconsistent,
@@ -234,7 +234,7 @@ impl Display for Error {
             ),
             Error::Inconsistent => write!(
                 f,
-                "database needs recovery after a failed or interrupted write; writes are disabled"
+                "database needs recovery after a failed or interrupted write"
             ),
             Error::Locked => write!(f, "database is locked by another user"),
             Error::Corrupt { description } => write!(f, "corrupt database: {description}"),

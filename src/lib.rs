@@ -86,8 +86,8 @@
 //! Changes are flushed to storage by [`Gdbm::sync`], [`Gdbm::close`] and dropping the database,
 //! or after every update in sync mode ([`OpenOptions::sync`]); until then a system crash or power
 //! failure can lose them. A single update is not atomic: if one fails or is interrupted part
-//! way, the database refuses further writes ([`Error::Inconsistent`], [`Gdbm::needs_recovery`])
-//! until it is rebuilt with [`Gdbm::recover`].
+//! way, the database refuses further reads and writes ([`Error::Inconsistent`],
+//! [`Gdbm::needs_recovery`]) until it is rebuilt with [`Gdbm::recover`].
 //!
 //! # Features
 //!
@@ -324,14 +324,27 @@ impl Gdbm {
 
     /// Whether the database needs [`recover`](Gdbm::recover): it was not closed properly after
     /// an interrupted update (its file is larger than its header records, C GDBM's
-    /// `GDBM_NEED_RECOVERY`), or a write through this handle failed part way. Reads still work
-    /// as far as the file allows, but may miss or misread records; writes fail with
-    /// [`Error::Inconsistent`].
+    /// `GDBM_NEED_RECOVERY`), or a write through this handle failed part way.
+    ///
+    /// Its contents can then not be relied on, so as in C GDBM every read and write fails with
+    /// [`Error::Inconsistent`] until [`recover`](Gdbm::recover) has rebuilt it; only that,
+    /// [`verify`](Gdbm::verify) and the accessors describing the database itself still work.
+    /// Recovery needs the database open for writing.
     pub fn needs_recovery(&self) -> bool {
         self.needs_recovery
             || self
                 .read_write
                 .is_some_and(|rw| rw.state == WriteState::Inconsistent)
+    }
+
+    // Reads and writes are refused while the database needs recovery, like C GDBM's
+    // GDBM_ASSERT_CONSISTENCY.
+    fn check_consistent(&self) -> Result<()> {
+        if self.needs_recovery() {
+            Err(Error::Inconsistent)
+        } else {
+            Ok(())
+        }
     }
 
     // Read and validate the header and directory of the database in f.
@@ -495,12 +508,15 @@ impl Gdbm {
     /// ```
     ///
     /// # Errors
-    /// Fails if a record cannot be read or `outf` cannot be written.
+    /// Fails if a record cannot be read or `outf` cannot be written, or with
+    /// [`Error::Inconsistent`] (writing nothing) if the database [needs
+    /// recovery](Gdbm::needs_recovery).
     pub fn export_ascii<P: AsRef<std::path::Path> + ?Sized>(
         &self,
         outf: &mut impl Write,
         pathname: Option<&P>,
     ) -> Result<()> {
+        self.check_consistent()?;
         self.export_ascii_header(outf, pathname.as_ref().map(std::convert::AsRef::as_ref))
             .map_err(Error::Io)
             .and_then(|()| self.export_ascii_records(outf))
@@ -568,8 +584,11 @@ impl Gdbm {
     /// ```
     ///
     /// # Errors
-    /// Fails if a record cannot be read or `outf` cannot be written.
+    /// Fails if a record cannot be read or `outf` cannot be written, or with
+    /// [`Error::Inconsistent`] (writing nothing) if the database [needs
+    /// recovery](Gdbm::needs_recovery).
     pub fn export_bin(&self, outf: &mut impl Write, format: BinDumpFormat) -> Result<()> {
+        self.check_consistent()?;
         Gdbm::export_bin_header(outf)
             .map_err(Error::Io)
             .and_then(|()| self.export_bin_records(outf, format))
@@ -800,8 +819,10 @@ impl Gdbm {
     /// entry found.
     ///
     /// # Errors
-    /// Fails if a bucket cannot be read.
+    /// Fails if a bucket cannot be read, or with [`Error::Inconsistent`] if the database [needs
+    /// recovery](Gdbm::needs_recovery).
     pub fn is_empty(&self) -> Result<bool> {
+        self.check_consistent()?;
         let mut cur_dir: usize = 0;
         while cur_dir < self.dir.dir.len() {
             if self.with_bucket(cur_dir, |bucket| bucket.count > 0)? {
@@ -840,8 +861,10 @@ impl Gdbm {
     /// ```
     ///
     /// # Errors
-    /// Fails if a bucket cannot be read.
+    /// Fails if a bucket cannot be read, or with [`Error::Inconsistent`] if the database [needs
+    /// recovery](Gdbm::needs_recovery).
     pub fn len(&self) -> Result<usize> {
+        self.check_consistent()?;
         let mut len: usize = 0;
         let mut cur_dir: usize = 0;
         let dir_max_elem = self.dir.dir.len();
@@ -853,7 +876,8 @@ impl Gdbm {
         Ok(len)
     }
 
-    /// Get an [`Iterator`] over the values in the database.
+    /// Get an [`Iterator`] over the values in the database. If the database [needs
+    /// recovery](Gdbm::needs_recovery), it yields only an [`Error::Inconsistent`].
     ///
     /// # Examples
     /// ```
@@ -877,7 +901,8 @@ impl Gdbm {
             .map(|data| data.and_then(|(_, value)| V::from_bytes(&value)))
     }
 
-    /// Get an [`Iterator`] over the keys in the database.
+    /// Get an [`Iterator`] over the keys in the database. If the database [needs
+    /// recovery](Gdbm::needs_recovery), it yields only an [`Error::Inconsistent`].
     ///
     /// # Examples
     /// ```
@@ -907,7 +932,8 @@ impl Gdbm {
             .map(|data| data.and_then(|(key, _)| K::from_bytes(&key)))
     }
 
-    /// Get an [`Iterator`] over the entries (key, value) pairs in the database.
+    /// Get an [`Iterator`] over the entries (key, value) pairs in the database. If the database
+    /// [needs recovery](Gdbm::needs_recovery), it yields only an [`Error::Inconsistent`].
     ///
     /// ```
     /// # use tempfile::tempdir;
@@ -954,8 +980,10 @@ impl Gdbm {
     /// ```
     ///
     /// # Errors
-    /// Fails if the database cannot be read or is corrupt.
+    /// Fails if the database cannot be read or is corrupt, or with [`Error::Inconsistent`] if
+    /// it [needs recovery](Gdbm::needs_recovery).
     pub fn contains_key<K: ToBytesRef + ?Sized>(&self, key: &K) -> Result<bool> {
+        self.check_consistent()?;
         self.int_get(key.to_bytes_ref().as_ref())
             .map(|result| result.is_some())
     }
@@ -1108,9 +1136,11 @@ impl Gdbm {
     /// ```
     ///
     /// # Errors
-    /// Fails if the database cannot be read or is corrupt, or with [`Error::BadData`] if the value
-    /// cannot be converted to `V`.
+    /// Fails if the database cannot be read or is corrupt, with [`Error::Inconsistent`] if it
+    /// [needs recovery](Gdbm::needs_recovery), or with [`Error::BadData`] if the value cannot be
+    /// converted to `V`.
     pub fn get<K: ToBytesRef + ?Sized, V: FromBytes>(&self, key: &K) -> Result<Option<V>> {
+        self.check_consistent()?;
         match self.int_get(key.to_bytes_ref().as_ref())? {
             None => Ok(None),
             Some(data) => V::from_bytes(&data.1).map(|v| Some(v)),
@@ -1318,6 +1348,7 @@ impl Gdbm {
     /// [`ImportMode::Insert`], or a record cannot be stored.
     pub fn import_ascii(&mut self, reader: &mut impl Read, mode: ImportMode) -> Result<DumpInfo> {
         self.check_writable()?;
+        self.check_consistent()?;
         let mut records = ASCIIImportIterator::new(reader)?;
         let mut info = DumpInfo::from_header(&records.header);
         info.count = self.import_records(&mut records, mode)?;
@@ -1382,6 +1413,7 @@ impl Gdbm {
         mode: ImportMode,
     ) -> Result<usize> {
         self.check_writable()?;
+        self.check_consistent()?;
         let mut records = BinaryImportIterator::new(format, reader)?;
         self.import_records(&mut records, mode)
     }
@@ -1730,6 +1762,7 @@ impl Gdbm {
     /// the file fails.
     pub fn remove<K: ToBytesRef + ?Sized>(&mut self, key: &K) -> Result<Option<Vec<u8>>> {
         self.check_writable()?;
+        self.check_consistent()?;
         self.int_remove(key.to_bytes_ref().as_ref())
             .and_then(|old_value| {
                 if old_value.is_some() {
@@ -2117,9 +2150,11 @@ impl Gdbm {
     /// ```
     ///
     /// # Errors
-    /// Fails if the database is read-only, or cannot be read or rebuilt.
+    /// Fails if the database is read-only, [needs recovery](Gdbm::needs_recovery)
+    /// ([`Error::Inconsistent`]; use [`recover`](Gdbm::recover)), or cannot be read or rebuilt.
     pub fn compact(&mut self) -> Result<()> {
         self.check_writable()?;
+        self.check_consistent()?;
         let (mut tmpdb, rename) = self.new_like()?;
         self.iter::<Vec<u8>, Vec<u8>>().try_for_each(|entry| {
             let (key, value) = entry?;
@@ -2502,7 +2537,10 @@ impl<'a> GDBMIterator<'a> {
                 bucket: 0,
                 element: 0,
             };
-            match db.with_bucket(0, |bucket| bucket.tab.first().unwrap().is_occupied()) {
+            let first = db.check_consistent().and_then(|()| {
+                db.with_bucket(0, |bucket| bucket.tab.first().unwrap().is_occupied())
+            });
+            match first {
                 Ok(true) => Some(Ok(slot)),
                 Ok(false) => Self::next_occupied_slot(db, &slot),
                 Err(e) => Some(Err(e)),

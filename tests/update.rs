@@ -188,9 +188,45 @@ fn unsynced_updates_survive_a_crash() {
     }
 }
 
+// Every read fails with Error::Inconsistent, and exports write nothing.
+fn assert_refuses_reads(db: &gdbm_native::Gdbm) {
+    use gdbm_native::Error::Inconsistent;
+
+    assert!(db.needs_recovery());
+    assert!(matches!(db.get::<_, String>("key 7"), Err(Inconsistent)));
+    assert!(matches!(db.contains_key("key 7"), Err(Inconsistent)));
+    assert!(matches!(db.len(), Err(Inconsistent)));
+    assert!(matches!(db.is_empty(), Err(Inconsistent)));
+    assert!(matches!(
+        db.iter::<Vec<u8>, Vec<u8>>().collect::<Vec<_>>().as_slice(),
+        [Err(Inconsistent)]
+    ));
+    assert!(matches!(
+        db.keys::<Vec<u8>>().collect::<Vec<_>>().as_slice(),
+        [Err(Inconsistent)]
+    ));
+    assert!(matches!(
+        db.values::<Vec<u8>>().collect::<Vec<_>>().as_slice(),
+        [Err(Inconsistent)]
+    ));
+    let mut dump = Vec::new();
+    assert!(matches!(
+        db.export_bin(&mut dump, gdbm_native::BinDumpFormat::Long64Le),
+        Err(Inconsistent)
+    ));
+    assert!(matches!(
+        db.export_ascii(&mut dump, None::<&str>),
+        Err(Inconsistent)
+    ));
+    assert!(dump.is_empty());
+}
+
 #[test]
 // A file larger than its header's next_block was not closed properly: like C GDBM
-// (GDBM_NEED_RECOVERY), it opens, but refuses writes until recovered.
+// (GDBM_NEED_RECOVERY), it opens, but refuses reads and writes until recovered.
+//
+// Bug: reads were served from such a file as far as it allowed, so could silently miss records
+// (a dump would succeed with some missing).
 fn interrupted_update_needs_recovery() {
     use std::io::Write;
 
@@ -211,24 +247,33 @@ fn interrupted_update_needs_recovery() {
         .write_all(&[0xaa; 3000])
         .unwrap();
 
-    // readable, read-only or not
-    let db = OpenOptions::new().open(&path).unwrap();
-    assert!(db.needs_recovery());
-    assert_eq!(db.len().unwrap(), 50);
-    drop(db);
+    // read-only: opens, but can only be inspected
+    let mut db = OpenOptions::new().open(&path).unwrap();
+    assert_refuses_reads(&db);
+    assert!(matches!(
+        db.recover(false),
+        Err(gdbm_native::Error::ReadOnly)
+    ));
+    assert_eq!(db.block_size(), db.bucket_size());
+    assert_eq!(db.verify().unwrap().records, 50);
+    db.close().unwrap();
 
     let mut db = OpenOptions::new().write(true).open(&path).unwrap();
-    assert!(db.needs_recovery());
-    assert_eq!(
-        db.get::<_, String>("key 7").unwrap().as_deref(),
-        Some("value")
-    );
+    assert_refuses_reads(&db);
     assert!(matches!(
         db.insert("new", "value"),
         Err(gdbm_native::Error::Inconsistent)
     ));
     assert!(matches!(
+        db.try_insert("new", "value"),
+        Err(gdbm_native::Error::Inconsistent)
+    ));
+    assert!(matches!(
         db.remove("key 7"),
+        Err(gdbm_native::Error::Inconsistent)
+    ));
+    assert!(matches!(
+        db.compact(),
         Err(gdbm_native::Error::Inconsistent)
     ));
     assert!(matches!(db.sync(), Err(gdbm_native::Error::Inconsistent)));
@@ -236,6 +281,10 @@ fn interrupted_update_needs_recovery() {
     let report = db.recover(false).unwrap();
     assert_eq!(report.recovered_keys, 50);
     assert!(!db.needs_recovery());
+    assert_eq!(
+        db.get::<_, String>("key 7").unwrap().as_deref(),
+        Some("value")
+    );
     db.insert("new", "value").unwrap();
     db.close().unwrap();
 
