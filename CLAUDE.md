@@ -12,7 +12,8 @@ Pure-Rust GDBM; on-disk compatible with GNU GDBM 1.23 (C).
 - Test: `cargo test --all-features`
 - Lint (CI uses -D warnings): `cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings`
 - C interop: `tests/interop/run.sh` (needs libgdbm + headers; `GDBM_PREFIX=...` if nonstandard; `REQUIRE_GDBM=1` fails instead of skipping).
-- CI: linux/macos × x86_64/aarch64 + interop; i686/armv7/s390x via `cross`; lint + rustdoc `-D warnings`; cargo-deny (`deny.toml`); fuzz smoke (`fuzz/`, nightly); MSRV 1.89 (edition 2024; `File::try_lock`). Local MSRV: `cargo +1.89 test` (installed).
+- CI (`.github/workflows/TestingCI.yml`; PRs + pushes to main): test on linux x86_64/aarch64, macOS aarch64, Windows x86_64 (C interop on all but Windows); lint (fmt, clippy with and without features, rustdoc `-D warnings`); cargo-deny (`deny.toml`); fuzz smoke (`fuzz/`, nightly); MSRV = `rust-version` in Cargo.toml (1.89: edition 2024, `File::try_lock`). No 32-bit or big-endian host runs the tests: those formats are covered by the `tests/data` fixtures only. Local MSRV: `cargo +1.89 test` (installed). Local Windows: `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine cargo test --target x86_64-pc-windows-gnu --all-features` (scratch `WINEPREFIX`; wine does not enforce Windows' mandatory file locks).
+- `.gitattributes` is `* -text`: fixtures are byte-exact, never let Git convert line endings.
 - Docs: `#![warn(missing_docs)]`; every public `Result` fn has `# Errors`; crate guide in `lib.rs` header.
 
 ## Map
