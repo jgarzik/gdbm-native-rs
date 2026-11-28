@@ -317,7 +317,7 @@ pub struct BucketCache {
     buckets: HashMap<u64, Bucket>,
     // 1st element is MRU
     queue: Vec<u64>,
-    // Offsets of the buckets that may be dirty: those inserted dirty or handed out for
+    // Offsets of the cached buckets that may be dirty: those inserted dirty or handed out for
     // modification since clear_dirty(). Lets dirty_list() avoid scanning the whole cache.
     maybe_dirty: HashSet<u64>,
 }
@@ -392,6 +392,8 @@ impl BucketCache {
                 .then_some(())
                 .and_then(|()| self.queue.pop())
                 .and_then(|offset| {
+                    // no longer cached, so no longer this cache's to write
+                    self.maybe_dirty.remove(&offset);
                     self.buckets
                         .remove(&offset)
                         .filter(|bucket| bucket.dirty)
@@ -604,5 +606,25 @@ mod test {
         let mut cache = BucketCache::new(1, Some((300, Bucket::new(0, 4, vec![]))));
         assert!(cache.insert(100, clean(100).1).is_some());
         assert_eq!(offsets(&cache), Vec::<u64>::new());
+    }
+
+    // Evicted buckets are forgotten: the set of possibly dirty offsets cannot outgrow the cache,
+    // however many dirty buckets pass through it between clear_dirty() calls (compact() and
+    // recover() fill a database without clearing).
+    #[test]
+    fn cache_dirty_tracking_is_bounded() {
+        let mut cache = BucketCache::new(4, None);
+        for offset in (1..=1000).map(|n| n * 512) {
+            let _ = cache.insert(offset, Bucket::new(0, 4, vec![]));
+            assert!(cache.maybe_dirty.len() <= 4, "{}", cache.maybe_dirty.len());
+        }
+        assert_eq!(cache.dirty_list().len(), 4);
+
+        // a bucket that is evicted, then cached again clean, is not listed
+        let mut clean = Bucket::new(0, 4, vec![]);
+        clean.dirty = false;
+        let _ = cache.insert(512, clean);
+        assert_eq!(cache.dirty_list().len(), 3);
+        assert!(cache.dirty_list().iter().all(|(offset, _)| *offset != 512));
     }
 }
