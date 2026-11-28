@@ -1718,7 +1718,7 @@ impl Gdbm {
     /// Fails if the database is read-only ([`Error::ReadOnly`]) or inconsistent after an earlier
     /// failed write ([`Error::Inconsistent`]), if the record is too large, or if reading or writing
     /// the file fails.
-    pub fn insert<V: ToBytesRef + ?Sized, K: ToBytesRef + ?Sized>(
+    pub fn insert<K: ToBytesRef + ?Sized, V: ToBytesRef + ?Sized>(
         &mut self,
         key: &K,
         value: &V,
