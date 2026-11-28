@@ -57,9 +57,12 @@ impl Header {
             dir_ofs: u64::from(block_size),
             dir_sz: block_size,
             dir_bits,
-            bucket_sz: Bucket::sizeof(layout) + bucket_elems * BucketElement::sizeof(layout),
+            // As C GDBM (gdbmopen.c: bucket_size = block_size), although the bucket's header
+            // and elements may not fill it.
+            bucket_sz: block_size,
             bucket_elems,
-            next_block: u64::from(block_size) * 3,
+            // header, directory, first bucket and a free block: see Gdbm::create()
+            next_block: u64::from(block_size) * 4,
             avail: AvailBlock::new(avail_elems, 0, vec![]),
             dirty: true,
             layout,
@@ -124,6 +127,10 @@ impl Header {
             header.next_block,
         )?;
 
+        // The avail stack (header.avail.next_block) is not checked here, as in C GDBM: only an
+        // allocation that pops it reads it, and Gdbm::read_stack_block() checks each block
+        // then. A database with a damaged stack can still be read and recovered.
+
         Ok(header)
     }
 
@@ -142,12 +149,8 @@ impl Header {
             });
         }
 
-        if self.next_block < file_size {
-            return Err(Error::BadHeaderNextBlock {
-                next_block: self.next_block,
-                file_size,
-            });
-        }
+        // next_block is not compared with the file size: free space may lie beyond the end of
+        // a shorter file, and a longer file needs recovery but can be opened (see Gdbm::open).
 
         if self
             .dir_ofs
@@ -202,6 +205,12 @@ impl Header {
         }
 
         Ok(())
+    }
+
+    // The sizes the header avail table can have: without and with a numsync header. Blocks on
+    // the avail stack record the one in effect when they were pushed.
+    pub fn avail_capacities(&self) -> [u32; 2] {
+        [false, true].map(|numsync| avail_capacity(self.layout, numsync, self.block_sz))
     }
 
     // file offset of the avail table within the header

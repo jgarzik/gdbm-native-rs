@@ -20,6 +20,8 @@ const DIR_SZ: usize = 16;
 const BUCKET_SZ: usize = 24;
 const BUCKET_ELEMS_FIELD: usize = 28;
 const NEXT_BLOCK: usize = 32;
+// header avail table's next_block (avail stack head), without numsync
+const AVAIL_NEXT_BLOCK: usize = 48;
 const BUCKET_COUNT: usize = 108;
 const BUCKET_ELEMS: usize = 112;
 const ELEM_SIZE: usize = 24;
@@ -267,4 +269,208 @@ fn fuzz_crash_inputs() {
         }
         insert_some(&path);
     }
+}
+
+#[test]
+// Bug: insert() removed the existing value before finding the replacement too large, so a
+// failed insert lost the stored value. (64-bit only: the value is 2 GiB of untouched memory.)
+#[cfg(target_pointer_width = "64")]
+fn failed_oversize_replace_keeps_old_value() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut db = create(&path, true);
+    db.insert("k", "old value").unwrap();
+    db.insert("other", "v").unwrap();
+
+    let huge = vec![0u8; i32::MAX as usize];
+    assert!(matches!(
+        db.insert("k", &huge),
+        Err(Error::RecordTooLarge { .. })
+    ));
+    drop(huge);
+
+    assert_eq!(
+        db.get::<_, String>("k").unwrap().as_deref(),
+        Some("old value")
+    );
+    assert_eq!(db.len().unwrap(), 2);
+    db.close().unwrap();
+
+    let db = OpenOptions::new().open(&path).unwrap();
+    assert_eq!(
+        db.get::<_, String>("k").unwrap().as_deref(),
+        Some("old value")
+    );
+}
+
+#[test]
+// Bug: the offset of the avail stack's top block (header avail next_block) was never checked,
+// so popping a "block" at offset 8 added the file header to the free list and a later insert
+// wrote record data over it.
+fn avail_stack_block_inside_header_is_rejected() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut db = create(&path, false);
+    db.insert("key", "value").unwrap();
+    db.close().unwrap();
+    let good = std::fs::read(&path).unwrap();
+    assert_eq!(u64_at(&good, AVAIL_NEXT_BLOCK), 0);
+
+    // inside the header, and beyond the end of the database
+    for offset in [8u64, 1 << 40] {
+        std::fs::write(&path, &good).unwrap();
+        patch(&path, AVAIL_NEXT_BLOCK, &offset.to_le_bytes());
+
+        let result = OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|mut db| {
+                for i in 0..100 {
+                    db.insert(format!("key {i}").as_str(), "some value")?;
+                }
+                db.close()
+            });
+        assert!(
+            matches!(result, Err(Error::BadAvailBlock { .. })),
+            "offset {offset}: {result:?}"
+        );
+        // the block was not popped, and the records stored before it was needed are intact
+        let file = std::fs::read(&path).unwrap();
+        assert_eq!(
+            file[AVAIL_NEXT_BLOCK..AVAIL_NEXT_BLOCK + 8],
+            offset.to_le_bytes()
+        );
+        let db = OpenOptions::new().open(&path).unwrap();
+        assert!(!db.needs_recovery());
+        let len = db.len().unwrap();
+        assert!((1..=100).contains(&len), "{len}");
+        assert_eq!(
+            db.get::<_, String>("key").unwrap().as_deref(),
+            Some("value")
+        );
+        assert_eq!(
+            db.iter::<String, String>().filter_map(Result::ok).count(),
+            len
+        );
+    }
+}
+
+#[test]
+// Bug: opening checked that each directory entry's bucket fits below next_block using the block
+// size, not the header's bucket size, so a bucket of a larger bucket size could extend past the
+// end of the database and only fail when read.
+fn directory_entries_are_checked_against_bucket_size() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    create(&path, false).close().unwrap();
+    let file = std::fs::read(&path).unwrap();
+    // the only bucket is the third of the database's four blocks
+    assert_eq!(u64_at(&file, NEXT_BLOCK), 4 * 512);
+    assert_eq!(u64_at(&file, u64_at(&file, DIR_OFS)), 2 * 512);
+
+    // ... so a bucket of three blocks would end beyond the database
+    let bucket_sz = 3 * 512u32;
+    let elems = (bucket_sz - BUCKET_ELEMS as u32) / ELEM_SIZE as u32;
+    patch(&path, BUCKET_SZ, &bucket_sz.to_le_bytes());
+    patch(&path, BUCKET_ELEMS_FIELD, &elems.to_le_bytes());
+    let result = OpenOptions::new().open(&path);
+    assert!(
+        matches!(result, Err(Error::BadDirectory { .. })),
+        "{result:?}"
+    );
+}
+
+#[test]
+// Bug: opening rejected a database whose avail stack head lies outside the database, although
+// only an allocation that pops the stack ever reads it: the records could not be read, nor the
+// database recovered. (C GDBM does not check the stack head when opening either.)
+fn bad_avail_stack_head_does_not_prevent_open() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut db = create(&path, false);
+    db.insert("key", "value").unwrap();
+    db.close().unwrap();
+
+    // inside the header, and beyond the end of the database
+    for offset in [8u64, 1 << 40] {
+        patch(&path, AVAIL_NEXT_BLOCK, &offset.to_le_bytes());
+
+        let db = OpenOptions::new().open(&path).unwrap();
+        assert!(!db.needs_recovery());
+        assert_eq!(
+            db.get::<_, String>("key").unwrap().as_deref(),
+            Some("value")
+        );
+        assert_eq!(db.len().unwrap(), 1);
+        // ... but the damage is reported
+        let result = db.verify();
+        assert!(
+            matches!(result, Err(Error::BadAvailBlock { .. })),
+            "offset {offset}: {result:?}"
+        );
+        drop(db);
+
+        let mut db = OpenOptions::new().write(true).open(&path).unwrap();
+        assert_eq!(db.recover(false).unwrap().recovered_keys, 1);
+        db.verify().unwrap();
+        db.insert("another key", "another value").unwrap();
+        db.close().unwrap();
+
+        let db = OpenOptions::new().open(&path).unwrap();
+        db.verify().unwrap();
+        assert_eq!(db.len().unwrap(), 2);
+        drop(db);
+
+        let mut db = OpenOptions::new().write(true).open(&path).unwrap();
+        db.remove("another key").unwrap();
+        db.close().unwrap();
+    }
+}
+
+#[test]
+// Bug: after an update failed part way, recover() salvaged records from the handle's
+// half-updated in-memory state rather than from the file. Here replacing a value fails after
+// the old value has been removed in memory: the file still holds it, but recover() lost it.
+fn recover_after_failed_update_salvages_the_file() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut db = create(&path, false);
+    db.insert("key", "value").unwrap();
+    db.insert("other", "another value").unwrap();
+    db.close().unwrap();
+
+    // a bad avail stack block fails the allocation of space for a new value too large for the bucket's free space
+    patch(&path, AVAIL_NEXT_BLOCK, &8u64.to_le_bytes());
+    let mut db = OpenOptions::new().write(true).open(&path).unwrap();
+    let result = db.insert("key", &vec![b'x'; 2000]);
+    assert!(
+        matches!(result, Err(Error::BadAvailBlock { .. })),
+        "{result:?}"
+    );
+    assert!(db.needs_recovery());
+
+    // Bug: until recovered, the handle served reads from that half-updated state. Like C GDBM
+    // it now refuses them.
+    assert!(matches!(
+        db.get::<_, String>("other"),
+        Err(Error::Inconsistent)
+    ));
+    assert!(matches!(db.len(), Err(Error::Inconsistent)));
+    assert!(matches!(
+        db.keys::<String>().collect::<Vec<_>>().as_slice(),
+        [Err(Error::Inconsistent)]
+    ));
+    assert!(matches!(db.compact(), Err(Error::Inconsistent)));
+
+    let report = db.recover(false).unwrap();
+    assert_eq!(report.recovered_keys, 2);
+    assert!(!db.needs_recovery());
+    assert_eq!(
+        db.get::<_, String>("key").unwrap().as_deref(),
+        Some("value")
+    );
+    assert_eq!(db.len().unwrap(), 2);
+    db.insert("key", &vec![b'x'; 2000]).unwrap();
+    db.close().unwrap();
+    OpenOptions::new().open(&path).unwrap().verify().unwrap();
 }

@@ -20,7 +20,10 @@ pub enum Error {
         /// Maximum file size.
         maximum: u64,
     },
-    /// Database may be inconsistent since an earlier error. Writes are disabled.
+    /// The database may be inconsistent: an earlier write failed part way, or the database was
+    /// not closed properly after an interrupted one. Reads and writes are refused until
+    /// [`Gdbm::recover`](crate::Gdbm::recover) rebuilds it; see
+    /// [`Gdbm::needs_recovery`](crate::Gdbm::needs_recovery).
     Inconsistent,
     /// The database file is locked by another user.
     Locked,
@@ -125,13 +128,6 @@ pub enum Error {
         /// Maximum is `i32::MAX`.
         maximum: u32,
     },
-    /// Next block offset in header is less than file size.
-    BadHeaderNextBlock {
-        /// Next block from header.
-        next_block: u64,
-        /// Database file size.
-        file_size: u64,
-    },
     /// Directory offset + size in header puts it outside the file.
     BadHeaderDirectoryOffset {
         /// Directory offset from header.
@@ -168,7 +164,8 @@ pub enum Error {
         /// Bucket elements expected from the bucket size.
         expected: u32,
     },
-    /// Free space lies outside the allocated area of the file.
+    /// Free space lies outside the allocated area of the file, or is too large for C GDBM's
+    /// `int`.
     BadAvailElem {
         /// Start of the avail block in the file.
         block_offset: u64,
@@ -189,6 +186,23 @@ pub enum Error {
         size: u32,
         /// Block size.
         block_size: u32,
+    },
+    /// A block of the free space (avail) stack lies outside the allocated area of the file.
+    BadAvailBlock {
+        /// Start of the avail block in the file.
+        offset: u64,
+        /// Size of the avail block.
+        size: u32,
+        /// End of allocated file space (`next_block` from the header).
+        next_block: u64,
+    },
+    /// A block of the free space (avail) stack records a header free space table size that a
+    /// database of this block size cannot have.
+    BadAvailBlockTable {
+        /// Start of the avail block in the file.
+        offset: u64,
+        /// Table size (in elements) recorded in the block.
+        elems: u32,
     },
     /// Too many items in an avail block.
     BadAvailCount {
@@ -220,7 +234,7 @@ impl Display for Error {
             ),
             Error::Inconsistent => write!(
                 f,
-                "database may be inconsistent after an earlier error; writes are disabled"
+                "database needs recovery after a failed or interrupted write"
             ),
             Error::Locked => write!(f, "database is locked by another user"),
             Error::Corrupt { description } => write!(f, "corrupt database: {description}"),
@@ -295,14 +309,6 @@ impl Display for Error {
                 f,
                 "corrupt database header: block size {size} is outside {minimum}..={maximum}"
             ),
-            Error::BadHeaderNextBlock {
-                next_block,
-                file_size,
-            } => write!(
-                f,
-                "corrupt database header: end of allocated space {next_block} is before the \
-                 end of the file {file_size}"
-            ),
             Error::BadHeaderDirectoryOffset {
                 offset,
                 size,
@@ -353,6 +359,20 @@ impl Display for Error {
                 f,
                 "corrupt database header: free space table of {elems} entries ({size} bytes) \
                  does not fit block size {block_size}"
+            ),
+            Error::BadAvailBlock {
+                offset,
+                size,
+                next_block,
+            } => write!(
+                f,
+                "corrupt database: free space table at {offset} ({size} bytes) is outside the \
+                 database ({next_block})"
+            ),
+            Error::BadAvailBlockTable { offset, elems } => write!(
+                f,
+                "corrupt database: free space table at {offset} records an impossible header \
+                 table size ({elems} entries)"
             ),
             Error::BadAvailCount {
                 block_offset,

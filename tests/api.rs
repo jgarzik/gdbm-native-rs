@@ -69,3 +69,14 @@ fn byte_array_keys_and_values() {
     assert_eq!(value.map(u32::from_be_bytes), Some(42));
     assert!(db.get::<_, [u8; 2]>(&[1u8, 2, 3]).is_err());
 }
+
+#[test]
+// insert() takes its type parameters in argument order (key, value), like try_insert() and get().
+fn insert_type_parameter_order() {
+    let mut db = OpenOptions::new().tempfile().unwrap();
+    let bytes = [1u8, 2, 3];
+    db.insert::<str, [u8]>("a", &bytes[..]).unwrap();
+    db.try_insert::<str, [u8]>("b", &bytes[..]).unwrap();
+    assert_eq!(db.get::<str, Vec<u8>>("a").unwrap(), Some(bytes.to_vec()));
+    assert_eq!(db.get::<str, Vec<u8>>("b").unwrap(), Some(bytes.to_vec()));
+}

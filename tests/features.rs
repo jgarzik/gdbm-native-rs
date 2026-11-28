@@ -60,8 +60,9 @@ fn getters() {
     let mut db = fill(&path, 500);
     db.sync().unwrap();
     assert_eq!(db.block_size(), 512);
-    // bucket header (112 bytes) plus 16 elements of 24 bytes
-    assert_eq!(db.bucket_size(), 496);
+    // as C GDBM: the block size, though the bucket header (112 bytes) plus 16 elements of 24
+    // bytes use only 496 of it
+    assert_eq!(db.bucket_size(), 512);
     assert!(db.dir_depth() >= 1);
     assert!(db.bucket_count() > 1);
     assert!(db.is_numsync());
@@ -150,4 +151,123 @@ fn recover_backup_permissions() {
     let backup = db.recover(true).unwrap().backup.unwrap();
     let mode = std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
+}
+
+#[test]
+#[cfg(feature = "diagnostic")]
+// Bug: show_header() printed the directory size and bits of a new database of this block size,
+// not those of the header, so was wrong once the directory had grown.
+fn show_header_reports_grown_directory() {
+    let dir = tempdir().unwrap();
+    let db = fill(&dir.path().join("db"), 5000);
+    assert!(db.dir_depth() > 6, "directory did not grow");
+
+    let mut header = Vec::new();
+    db.show_header(&mut header).unwrap();
+    let header = String::from_utf8(header).unwrap();
+    let mut directory = Vec::new();
+    db.show_directory(&mut directory).unwrap();
+    let directory = String::from_utf8(directory).unwrap();
+
+    let bits = db.dir_depth();
+    // 8-byte directory entries
+    let size = 8 << bits;
+    assert!(header.contains(&format!("dir-size {size}\n")), "{header}");
+    assert!(header.contains(&format!("dir-bits {bits}\n")), "{header}");
+    assert!(directory.starts_with(&format!("size {size}\nbits {bits}\n")));
+}
+
+#[test]
+// Bug: new databases recorded a bucket size of exactly the bucket header plus its elements,
+// where C GDBM records the block size (gdbmopen.c: bucket_size = block_size).
+fn new_database_bucket_size_is_block_size() {
+    // what C GDBM writes
+    for fixture in ["basic.db.le64", "basic.db.le32.numsync", "basic.db.be64"] {
+        let path: std::path::PathBuf = [env!("CARGO_MANIFEST_DIR"), "tests/data", fixture]
+            .iter()
+            .collect();
+        let db = OpenOptions::new().open(&path).unwrap();
+        assert_eq!(db.bucket_size(), db.block_size(), "{fixture}");
+    }
+
+    let dir = tempdir().unwrap();
+    for layout in [Layout::Off32, Layout::Off64Align4, Layout::Off64Align8] {
+        for numsync in [false, true] {
+            for block_size in [512, 1024, 2048, 4096, 8192] {
+                let path = dir.path().join("db");
+                let _ = std::fs::remove_file(&path);
+                let mut db = OpenOptions::new()
+                    .create(true)
+                    .layout(layout)
+                    .numsync(numsync)
+                    .block_size(gdbm_native::BlockSize::Exactly(block_size))
+                    .open(&path)
+                    .unwrap();
+                assert_eq!(db.bucket_size(), block_size, "{layout:?} {block_size}");
+
+                // enough records to split buckets
+                for i in 0..300 {
+                    db.insert(format!("key {i}").as_str(), "value").unwrap();
+                }
+                db.verify().unwrap();
+                db.close().unwrap();
+
+                let db = OpenOptions::new().open(&path).unwrap();
+                assert_eq!(db.bucket_size(), block_size, "{layout:?} {block_size}");
+                assert_eq!(db.layout(), layout);
+                assert_eq!(db.len().unwrap(), 300);
+            }
+        }
+    }
+}
+
+#[test]
+// A new, empty database is byte for byte what C GDBM creates: four blocks (header, directory,
+// the first bucket, and a free block recorded in that bucket's free space table).
+//
+// Bug: new databases were three blocks long, without the free block.
+fn new_database_is_what_c_gdbm_creates() {
+    use gdbm_native::Endian;
+
+    let dir = tempdir().unwrap();
+    for (flavor, layout, endian) in [
+        ("le64", Layout::Off64Align8, Endian::Little),
+        ("be64", Layout::Off64Align8, Endian::Big),
+        ("le32", Layout::Off64Align4, Endian::Little),
+        ("be32", Layout::Off64Align8, Endian::Big),
+    ] {
+        for numsync in [false, true] {
+            let fixture = format!("empty.db.{flavor}{}", if numsync { ".numsync" } else { "" });
+            let expected = std::fs::read(
+                [env!("CARGO_MANIFEST_DIR"), "tests/data", &fixture]
+                    .iter()
+                    .collect::<std::path::PathBuf>(),
+            )
+            .unwrap();
+            assert_eq!(expected.len(), 4 * 512, "{fixture}");
+
+            let path = dir.path().join(&fixture);
+            let db = OpenOptions::new()
+                .create(true)
+                // not locked, so that the file can be read while open on any platform
+                .lock(false)
+                .layout(layout)
+                .endian(endian)
+                .numsync(numsync)
+                .block_size(gdbm_native::BlockSize::Exactly(512))
+                .open(&path)
+                .unwrap();
+            db.verify().unwrap();
+
+            // As written by creating it: syncing or closing a numsync database counts a sync
+            // in its header, which C GDBM's gdbm_close (used for the fixtures) does not.
+            let created = std::fs::read(&path).unwrap();
+            db.close().unwrap();
+            assert_eq!(created.len(), expected.len(), "{fixture}");
+            let differing = (0..created.len())
+                .filter(|&at| created[at] != expected[at])
+                .collect::<Vec<_>>();
+            assert!(differing.is_empty(), "{fixture}: bytes {differing:?}");
+        }
+    }
 }

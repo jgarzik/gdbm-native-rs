@@ -70,6 +70,25 @@ pub struct OpenOptions {
     pub(crate) endian: Endian,
 }
 
+// Whether path still names the open file f, where the platform can tell.
+pub(crate) fn is_file_at(f: &std::fs::File, path: &std::path::Path) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = f.metadata()?;
+        match std::fs::metadata(path) {
+            Ok(named) => Ok((named.dev(), named.ino()) == (opened.dev(), opened.ino())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(Error::Io(e)),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (f, path);
+        Ok(true)
+    }
+}
+
 impl Default for OpenOptions {
     fn default() -> Self {
         Self {
@@ -111,7 +130,7 @@ impl OpenOptions {
     }
 
     /// Sync mode (default `false`) flushes data to disk after every database update. It improves
-    /// the chances of surviving a crash, at the expense of performance. See
+    /// the chances of surviving a system crash, at the expense of performance. See
     /// [`Gdbm::set_sync`](crate::Gdbm::set_sync).
     pub fn sync(&mut self, sync: bool) -> &mut Self {
         self.sync = sync;
@@ -180,13 +199,18 @@ impl OpenOptions {
         self
     }
 
-    // Lock f, shared or exclusive, unless locking is disabled.
-    fn lock_file(&self, f: &std::fs::File, exclusive: bool) -> Result<()> {
+    // Lock f, shared or exclusive, unless locking is disabled. Waits for the lock until
+    // `deadline`, if there is one.
+    fn lock_file(
+        &self,
+        f: &std::fs::File,
+        exclusive: bool,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<()> {
         if !self.lock {
             return Ok(());
         }
 
-        let deadline = self.lock_wait.map(|wait| std::time::Instant::now() + wait);
         loop {
             let result = if exclusive {
                 f.try_lock()
@@ -209,6 +233,37 @@ impl OpenOptions {
         }
     }
 
+    // Open the database file with `open` and lock it, shared or exclusive.
+    //
+    // compact() and recover() replace the database file by renaming a new one over it, so the
+    // file opened may no longer be the database by the time its lock is granted (the lock is
+    // released when the replaced file is closed). Open again until the locked file is the one
+    // the database's path names, which `is_current` tells.
+    //
+    // Both are bounded. The lock_wait timeout covers all the attempts together. And after
+    // REOPEN_LIMIT attempts the file last opened and locked is used regardless: a filesystem
+    // that does not report stable file identities (some FUSE and network filesystems) never
+    // passes `is_current`, and its databases must still open, as they did before this check.
+    pub(crate) fn open_locked(
+        &self,
+        exclusive: bool,
+        mut open: impl FnMut() -> std::io::Result<std::fs::File>,
+        is_current: impl Fn(&std::fs::File) -> Result<bool>,
+    ) -> Result<std::fs::File> {
+        const REOPEN_LIMIT: usize = 8;
+
+        let deadline = self.lock_wait.map(|wait| std::time::Instant::now() + wait);
+        let mut attempt = 1;
+        loop {
+            let f = open()?;
+            self.lock_file(&f, exclusive, deadline)?;
+            if !self.lock || attempt >= REOPEN_LIMIT || is_current(&f)? {
+                return Ok(f);
+            }
+            attempt += 1;
+        }
+    }
+
     /// Open the database at `path` with these options.
     ///
     /// # Errors
@@ -226,15 +281,20 @@ impl OpenOptions {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(mode);
         }
-        let f = options.open(&path)?;
-        self.lock_file(&f, writable)?;
+        let f = self.open_locked(
+            writable,
+            || options.open(&path),
+            |f| is_file_at(f, path.as_ref()),
+        )?;
 
         let mut db = if self.create && f.metadata()?.len() == 0 {
-            Gdbm::create(f, self)
+            Gdbm::create(f, self, false)
         } else {
             Gdbm::open(f, self, writable)
         }?;
         db.path = Some(path.as_ref().to_path_buf());
+        db.location = std::path::absolute(path.as_ref()).ok();
+        db.locked = self.lock;
         Ok(db)
     }
 
@@ -260,6 +320,7 @@ impl OpenOptions {
     /// # }
     /// ```
     pub fn tempfile(&self) -> Result<Gdbm> {
-        Gdbm::create(tempfile::tempfile()?, self)
+        // nothing can open the file after a crash, so its metadata need not be kept current
+        Gdbm::create(tempfile::tempfile()?, self, true)
     }
 }

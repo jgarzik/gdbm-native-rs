@@ -126,3 +126,170 @@ fn api_insert() {
         .map_err(|e: String| println!("{e}"))
         .unwrap();
 }
+
+// one record of each of several sizes, some large enough to grow the file
+fn crash_records() -> Vec<(String, Vec<u8>)> {
+    (0..60usize)
+        .map(|i| (format!("key {i}"), vec![i as u8; 1 + (i % 6) * 700]))
+        .collect()
+}
+
+#[test]
+// Bug: updates wrote record data at once but the header, directory and buckets only on sync()
+// or drop. A process that died in between left a file larger than its header's next_block,
+// which could not be opened at all ("end of allocated space ... is before the end of the
+// file"), so not even recover() was reachable. Like C GDBM, every update now leaves the file
+// consistent.
+fn unsynced_updates_survive_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    // unlocked: the "crashed" handle below is never closed, so would keep its lock
+    let mut db = OpenOptions::new()
+        .create(true)
+        .lock(false)
+        .block_size(gdbm_native::BlockSize::Exactly(512))
+        .open(&path)
+        .unwrap();
+    db.insert("first", "synced").unwrap();
+    db.sync().unwrap();
+
+    let records = crash_records();
+    for (key, value) in &records {
+        db.insert(key.as_str(), value).unwrap();
+    }
+    for (key, _) in records.iter().step_by(3) {
+        db.remove(key.as_str()).unwrap();
+    }
+    db.set_numsync(false).unwrap();
+    // the process dies: nothing is written or flushed on the way out
+    std::mem::forget(db);
+
+    for write in [false, true] {
+        let db = OpenOptions::new()
+            .write(write)
+            .lock(false)
+            .open(&path)
+            .unwrap();
+        assert!(!db.needs_recovery());
+        assert!(!db.is_numsync());
+        db.verify().unwrap();
+        assert_eq!(
+            db.len().unwrap(),
+            1 + records.len() - records.len().div_ceil(3)
+        );
+        for (i, (key, value)) in records.iter().enumerate() {
+            let expected = (i % 3 != 0).then_some(value);
+            assert_eq!(
+                db.get::<_, Vec<u8>>(key.as_str()).unwrap().as_ref(),
+                expected
+            );
+        }
+        std::mem::forget(db);
+    }
+}
+
+// Every read fails with Error::Inconsistent, and exports write nothing.
+fn assert_refuses_reads(db: &gdbm_native::Gdbm) {
+    use gdbm_native::Error::Inconsistent;
+
+    assert!(db.needs_recovery());
+    assert!(matches!(db.get::<_, String>("key 7"), Err(Inconsistent)));
+    assert!(matches!(db.contains_key("key 7"), Err(Inconsistent)));
+    assert!(matches!(db.len(), Err(Inconsistent)));
+    assert!(matches!(db.is_empty(), Err(Inconsistent)));
+    assert!(matches!(
+        db.iter::<Vec<u8>, Vec<u8>>().collect::<Vec<_>>().as_slice(),
+        [Err(Inconsistent)]
+    ));
+    assert!(matches!(
+        db.keys::<Vec<u8>>().collect::<Vec<_>>().as_slice(),
+        [Err(Inconsistent)]
+    ));
+    assert!(matches!(
+        db.values::<Vec<u8>>().collect::<Vec<_>>().as_slice(),
+        [Err(Inconsistent)]
+    ));
+    let mut dump = Vec::new();
+    assert!(matches!(
+        db.export_bin(&mut dump, gdbm_native::BinDumpFormat::Long64Le),
+        Err(Inconsistent)
+    ));
+    assert!(matches!(
+        db.export_ascii(&mut dump, None::<&str>),
+        Err(Inconsistent)
+    ));
+    assert!(dump.is_empty());
+}
+
+#[test]
+// A file larger than its header's next_block was not closed properly: like C GDBM
+// (GDBM_NEED_RECOVERY), it opens, but refuses reads and writes until recovered.
+//
+// Bug: reads were served from such a file as far as it allowed, so could silently miss records
+// (a dump would succeed with some missing).
+fn interrupted_update_needs_recovery() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut db = OpenOptions::new().create(true).open(&path).unwrap();
+    assert!(!db.needs_recovery());
+    for i in 0..50 {
+        db.insert(format!("key {i}").as_str(), "value").unwrap();
+    }
+    db.close().unwrap();
+
+    // as left by an update that wrote a record at the end of the file, but not its metadata
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(&[0xaa; 3000])
+        .unwrap();
+
+    // read-only: opens, but can only be inspected
+    let mut db = OpenOptions::new().open(&path).unwrap();
+    assert_refuses_reads(&db);
+    assert!(matches!(
+        db.recover(false),
+        Err(gdbm_native::Error::ReadOnly)
+    ));
+    assert_eq!(db.block_size(), db.bucket_size());
+    assert_eq!(db.verify().unwrap().records, 50);
+    db.close().unwrap();
+
+    let mut db = OpenOptions::new().write(true).open(&path).unwrap();
+    assert_refuses_reads(&db);
+    assert!(matches!(
+        db.insert("new", "value"),
+        Err(gdbm_native::Error::Inconsistent)
+    ));
+    assert!(matches!(
+        db.try_insert("new", "value"),
+        Err(gdbm_native::Error::Inconsistent)
+    ));
+    assert!(matches!(
+        db.remove("key 7"),
+        Err(gdbm_native::Error::Inconsistent)
+    ));
+    assert!(matches!(
+        db.compact(),
+        Err(gdbm_native::Error::Inconsistent)
+    ));
+    assert!(matches!(db.sync(), Err(gdbm_native::Error::Inconsistent)));
+
+    let report = db.recover(false).unwrap();
+    assert_eq!(report.recovered_keys, 50);
+    assert!(!db.needs_recovery());
+    assert_eq!(
+        db.get::<_, String>("key 7").unwrap().as_deref(),
+        Some("value")
+    );
+    db.insert("new", "value").unwrap();
+    db.close().unwrap();
+
+    let db = OpenOptions::new().open(&path).unwrap();
+    assert!(!db.needs_recovery());
+    assert_eq!(db.len().unwrap(), 51);
+    db.verify().unwrap();
+}

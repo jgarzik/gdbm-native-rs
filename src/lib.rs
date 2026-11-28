@@ -79,8 +79,15 @@
 //! Database files and dumps are treated as untrusted input: corruption is reported as an
 //! [`Error`] rather than a panic or unbounded allocation. [`Gdbm::verify`] checks a database's
 //! use of file space and [`Gdbm::recover`] rebuilds a damaged database from what can still be
-//! read. Writes are not atomic: if one fails part way, the database refuses further writes
-//! ([`Error::Inconsistent`]) until reopened or recovered.
+//! read.
+//!
+//! Like C GDBM, every update writes what it changed to the database file before returning, so
+//! the file is consistent between updates and a crash of the process loses no completed update.
+//! Changes are flushed to storage by [`Gdbm::sync`], [`Gdbm::close`] and dropping the database,
+//! or after every update in sync mode ([`OpenOptions::sync`]); until then a system crash or power
+//! failure can lose them. A single update is not atomic: if one fails or is interrupted part
+//! way, the database refuses further reads and writes ([`Error::Inconsistent`],
+//! [`Gdbm::needs_recovery`]) until it is rebuilt with [`Gdbm::recover`].
 //!
 //! # Features
 //!
@@ -120,7 +127,7 @@ use import::{ASCIIImportIterator, BinaryImportIterator};
 pub use magic::Magic;
 pub use options::{BlockSize, OpenOptions};
 pub use ser::{Endian, Layout};
-use ser::{Format, Offset};
+use ser::{Format, Offset, read32};
 use std::fs::File;
 
 /// Our claimed GDBM lib version compatibility. Appears in dump files.
@@ -137,17 +144,29 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 enum WriteState {
+    // everything is written and flushed to storage
     #[default]
     Clean,
+    // there are changes not yet flushed to storage, some perhaps not yet written to the file
     Dirty,
+    // an update failed part way, or the file needed recovery when opened: writes are refused
     Inconsistent,
 }
 
 // state of a database opened for writing
 #[derive(Copy, Clone, Debug, Default)]
 struct WriteMode {
+    // flush to storage after every update
     sync: bool,
     state: WriteState,
+    // Leave changed metadata in memory until sync() rather than writing it after every update:
+    // for temporary databases, which nothing can open after a crash.
+    batch: bool,
+    // When Inconsistent: whether that is because a completed update could not be written to
+    // the file (write_dirty() failed), so that the header, directory and bucket cache in memory
+    // are whole and the file is not. Otherwise an update failed part way, and it is memory that
+    // cannot be trusted.
+    unwritten: bool,
 }
 
 // Write a bucket padded to the header's bucket size, which may exceed the serialized size of a
@@ -233,8 +252,14 @@ pub struct Gdbm {
 
     // None if opened read-only
     read_write: Option<WriteMode>,
-    // None for temporary databases
+    // as given when opening; None for temporary databases
     pub(crate) path: Option<std::path::PathBuf>,
+    // path made absolute when opening, so that it survives a change of current directory
+    pub(crate) location: Option<std::path::PathBuf>,
+    // whether the database file is locked
+    pub(crate) locked: bool,
+    // whether the file was found to need recovery when opened
+    needs_recovery: bool,
 }
 
 /// Summary of a consistent database, returned by [`Gdbm::verify`].
@@ -297,11 +322,37 @@ impl Gdbm {
         self.read_write.is_some()
     }
 
-    fn open(mut f: File, open_options: &OpenOptions, writable: bool) -> Result<Gdbm> {
-        let metadata = f.metadata()?;
+    /// Whether the database needs [`recover`](Gdbm::recover): it was not closed properly after
+    /// an interrupted update (its file is larger than its header records, C GDBM's
+    /// `GDBM_NEED_RECOVERY`), or a write through this handle failed part way.
+    ///
+    /// Its contents can then not be relied on, so as in C GDBM every read and write fails with
+    /// [`Error::Inconsistent`] until [`recover`](Gdbm::recover) has rebuilt it; only that,
+    /// [`verify`](Gdbm::verify) and the accessors describing the database itself still work.
+    /// Recovery needs the database open for writing.
+    pub fn needs_recovery(&self) -> bool {
+        self.needs_recovery
+            || self
+                .read_write
+                .is_some_and(|rw| rw.state == WriteState::Inconsistent)
+    }
+
+    // Reads and writes are refused while the database needs recovery, like C GDBM's
+    // GDBM_ASSERT_CONSISTENCY.
+    fn check_consistent(&self) -> Result<()> {
+        if self.needs_recovery() {
+            Err(Error::Inconsistent)
+        } else {
+            Ok(())
+        }
+    }
+
+    // Read and validate the header and directory of the database in f.
+    fn load(mut f: &File) -> Result<(Header, Directory)> {
+        let file_size = f.metadata()?.len();
 
         f.seek(SeekFrom::Start(0))?;
-        let header = Header::from_reader(metadata.len(), &mut f)?;
+        let header = Header::from_reader(file_size, &mut f)?;
 
         f.seek(SeekFrom::Start(header.dir_ofs))?;
         let dir = Directory::from_reader(header.layout, header.dir_sz, &mut f)?;
@@ -310,13 +361,25 @@ impl Gdbm {
         if !dir.validate(
             u64::from(header.block_sz),
             header.next_block,
-            header.block_sz,
+            header.bucket_sz,
         ) {
             return Err(Error::BadDirectory {
                 offset: header.dir_ofs,
                 length: header.dir_sz,
             });
         }
+
+        Ok((header, dir))
+    }
+
+    fn open(f: File, open_options: &OpenOptions, writable: bool) -> Result<Gdbm> {
+        let (header, dir) = Self::load(&f)?;
+
+        // A file larger than its header records was not closed properly: an update wrote
+        // record data at the end of the file, but not (all of) the buckets, directory and
+        // header that refer to it. As C GDBM (GDBM_NEED_RECOVERY) the database opens, but
+        // refuses writes until recovered. (Free space may lie past the end of a shorter file.)
+        let needs_recovery = header.next_block < f.metadata()?.len();
 
         let bucket_cache = {
             let cache_buckets = {
@@ -334,9 +397,18 @@ impl Gdbm {
             bucket_cache: RefCell::new(bucket_cache),
             char_sign: Cell::new(open_options.char_sign),
             path: None,
+            location: None,
+            locked: false,
+            needs_recovery,
             read_write: writable.then_some(WriteMode {
                 sync: open_options.sync,
-                state: WriteState::Clean,
+                state: if needs_recovery {
+                    WriteState::Inconsistent
+                } else {
+                    WriteState::Clean
+                },
+                batch: false,
+                unwritten: false,
             }),
         })
     }
@@ -436,12 +508,15 @@ impl Gdbm {
     /// ```
     ///
     /// # Errors
-    /// Fails if a record cannot be read or `outf` cannot be written.
+    /// Fails if a record cannot be read or `outf` cannot be written, or with
+    /// [`Error::Inconsistent`] (writing nothing) if the database [needs
+    /// recovery](Gdbm::needs_recovery).
     pub fn export_ascii<P: AsRef<std::path::Path> + ?Sized>(
         &self,
         outf: &mut impl Write,
         pathname: Option<&P>,
     ) -> Result<()> {
+        self.check_consistent()?;
         self.export_ascii_header(outf, pathname.as_ref().map(std::convert::AsRef::as_ref))
             .map_err(Error::Io)
             .and_then(|()| self.export_ascii_records(outf))
@@ -509,8 +584,11 @@ impl Gdbm {
     /// ```
     ///
     /// # Errors
-    /// Fails if a record cannot be read or `outf` cannot be written.
+    /// Fails if a record cannot be read or `outf` cannot be written, or with
+    /// [`Error::Inconsistent`] (writing nothing) if the database [needs
+    /// recovery](Gdbm::needs_recovery).
     pub fn export_bin(&self, outf: &mut impl Write, format: BinDumpFormat) -> Result<()> {
+        self.check_consistent()?;
         Gdbm::export_bin_header(outf)
             .map_err(Error::Io)
             .and_then(|()| self.export_bin_records(outf, format))
@@ -698,28 +776,14 @@ impl Gdbm {
         }
         report.buckets = seen.len();
 
-        let stack_block_size = AvailBlock::stack_block_size(header.layout, header.avail.sz);
         let mut next = header.avail.next_block;
         let mut blocks = std::collections::HashSet::new();
         while next != 0 {
             if !blocks.insert(next) {
                 return Err(corrupt(format!("avail stack loops at {next}")));
             }
-            let mut f = &self.f;
-            f.seek(SeekFrom::Start(next))?;
-            let capacity = AvailBlock::stack_block_capacity(header.layout, header.avail.sz);
-            let block = AvailBlock::from_reader(header.layout, next, capacity, &mut f)?;
-            block.validate(
-                next,
-                capacity,
-                u64::from(header.block_sz),
-                header.next_block,
-            )?;
-            extents.push((
-                next,
-                u64::from(stack_block_size),
-                format!("avail block at {next}"),
-            ));
+            let (block, size) = self.read_stack_block(next)?;
+            extents.push((next, u64::from(size), format!("avail block at {next}")));
             for elem in &block.elems {
                 free(
                     &mut extents,
@@ -755,8 +819,10 @@ impl Gdbm {
     /// entry found.
     ///
     /// # Errors
-    /// Fails if a bucket cannot be read.
+    /// Fails if a bucket cannot be read, or with [`Error::Inconsistent`] if the database [needs
+    /// recovery](Gdbm::needs_recovery).
     pub fn is_empty(&self) -> Result<bool> {
+        self.check_consistent()?;
         let mut cur_dir: usize = 0;
         while cur_dir < self.dir.dir.len() {
             if self.with_bucket(cur_dir, |bucket| bucket.count > 0)? {
@@ -795,8 +861,10 @@ impl Gdbm {
     /// ```
     ///
     /// # Errors
-    /// Fails if a bucket cannot be read.
+    /// Fails if a bucket cannot be read, or with [`Error::Inconsistent`] if the database [needs
+    /// recovery](Gdbm::needs_recovery).
     pub fn len(&self) -> Result<usize> {
+        self.check_consistent()?;
         let mut len: usize = 0;
         let mut cur_dir: usize = 0;
         let dir_max_elem = self.dir.dir.len();
@@ -808,7 +876,8 @@ impl Gdbm {
         Ok(len)
     }
 
-    /// Get an [`Iterator`] over the values in the database.
+    /// Get an [`Iterator`] over the values in the database. If the database [needs
+    /// recovery](Gdbm::needs_recovery), it yields only an [`Error::Inconsistent`].
     ///
     /// # Examples
     /// ```
@@ -832,7 +901,8 @@ impl Gdbm {
             .map(|data| data.and_then(|(_, value)| V::from_bytes(&value)))
     }
 
-    /// Get an [`Iterator`] over the keys in the database.
+    /// Get an [`Iterator`] over the keys in the database. If the database [needs
+    /// recovery](Gdbm::needs_recovery), it yields only an [`Error::Inconsistent`].
     ///
     /// # Examples
     /// ```
@@ -862,7 +932,8 @@ impl Gdbm {
             .map(|data| data.and_then(|(key, _)| K::from_bytes(&key)))
     }
 
-    /// Get an [`Iterator`] over the entries (key, value) pairs in the database.
+    /// Get an [`Iterator`] over the entries (key, value) pairs in the database. If the database
+    /// [needs recovery](Gdbm::needs_recovery), it yields only an [`Error::Inconsistent`].
     ///
     /// ```
     /// # use tempfile::tempdir;
@@ -909,8 +980,10 @@ impl Gdbm {
     /// ```
     ///
     /// # Errors
-    /// Fails if the database cannot be read or is corrupt.
+    /// Fails if the database cannot be read or is corrupt, or with [`Error::Inconsistent`] if
+    /// it [needs recovery](Gdbm::needs_recovery).
     pub fn contains_key<K: ToBytesRef + ?Sized>(&self, key: &K) -> Result<bool> {
+        self.check_consistent()?;
         self.int_get(key.to_bytes_ref().as_ref())
             .map(|result| result.is_some())
     }
@@ -1063,9 +1136,11 @@ impl Gdbm {
     /// ```
     ///
     /// # Errors
-    /// Fails if the database cannot be read or is corrupt, or with [`Error::BadData`] if the value
-    /// cannot be converted to `V`.
+    /// Fails if the database cannot be read or is corrupt, with [`Error::Inconsistent`] if it
+    /// [needs recovery](Gdbm::needs_recovery), or with [`Error::BadData`] if the value cannot be
+    /// converted to `V`.
     pub fn get<K: ToBytesRef + ?Sized, V: FromBytes>(&self, key: &K) -> Result<Option<V>> {
+        self.check_consistent()?;
         match self.int_get(key.to_bytes_ref().as_ref())? {
             None => Ok(None),
             Some(data) => V::from_bytes(&data.1).map(|v| Some(v)),
@@ -1117,12 +1192,10 @@ impl Gdbm {
     /// # Errors
     /// Fails if `w` cannot be written.
     pub fn show_header(&self, w: &mut impl Write) -> io::Result<()> {
-        let (dir_sz, dir_bits) = build_dir_size(self.header.layout.offset, self.header.block_sz);
-
         writeln!(w, "magic {}", self.header.magic)?;
         writeln!(w, "dir-offset {}", self.header.dir_ofs)?;
-        writeln!(w, "dir-size {dir_sz}")?;
-        writeln!(w, "dir-bits {dir_bits}")?;
+        writeln!(w, "dir-size {}", self.header.dir_sz)?;
+        writeln!(w, "dir-bits {}", self.header.dir_bits)?;
         writeln!(w, "block-size {}", self.header.block_sz)?;
         writeln!(w, "bucket-elems {}", self.header.bucket_elems)?;
         writeln!(w, "bucket-size {}", self.header.bucket_sz)?;
@@ -1145,8 +1218,8 @@ impl Gdbm {
         writeln!(w, "size {}", self.header.dir_sz)?;
         writeln!(w, "bits {}", self.header.dir_bits)?;
 
-        for n in 0..self.dir.dir.len() {
-            writeln!(w, "{n}: {}", self.dir.dir[n])?;
+        for (n, offset) in self.dir.dir.iter().enumerate() {
+            writeln!(w, "{n}: {offset}")?;
         }
 
         Ok(())
@@ -1154,7 +1227,8 @@ impl Gdbm {
 }
 
 impl Gdbm {
-    fn create(f: File, open_options: &OpenOptions) -> Result<Gdbm> {
+    // Create a database in the empty file f. `batch`: see WriteMode.
+    fn create(f: File, open_options: &OpenOptions, batch: bool) -> Result<Gdbm> {
         let layout = Format::new(open_options.layout, open_options.endian);
 
         let (block_size, dir_bits) = match open_options.block_size {
@@ -1173,9 +1247,15 @@ impl Gdbm {
             });
         }
 
+        // As C GDBM (gdbmopen.c): block 0 is the header, block 1 the directory, block 2 the
+        // only bucket, and block 3 is free space recorded in that bucket's avail table.
         let header = Header::new(block_size, layout, dir_bits, open_options.numsync);
-        let bucket = Bucket::new(0, header.bucket_elems as usize, vec![]);
-        let bucket_offset = header.next_block - u64::from(block_size);
+        let bucket_offset = u64::from(block_size) * 2;
+        let free = AvailElem {
+            addr: u64::from(block_size) * 3,
+            sz: block_size,
+        };
+        let bucket = Bucket::new(0, header.bucket_elems as usize, vec![free]);
         let dir = Directory::new(vec![bucket_offset; 1 << header.dir_bits]);
 
         let bucket_cache = {
@@ -1194,24 +1274,30 @@ impl Gdbm {
             bucket_cache: RefCell::new(bucket_cache),
             char_sign: Cell::new(open_options.char_sign),
             path: None,
+            location: None,
+            locked: false,
+            needs_recovery: false,
             read_write: Some(WriteMode {
                 sync: open_options.sync,
                 state: WriteState::Dirty,
+                batch,
+                unwritten: false,
             }),
         };
 
-        if db.rw().sync {
-            db.sync()?;
-        }
+        // as C GDBM, write the new database out at once
+        db.end_update()?;
 
         Ok(db)
     }
 
     /// Set the database sync mode.
     ///
-    /// When sync mode is enabled, database metadata is written for every write operation.
-    /// This impacts performance, but increases the chances of the database surviving a system
-    /// crash.
+    /// When sync mode is enabled, every write operation ends with a [`sync`](Gdbm::sync),
+    /// flushing the database file to storage. This impacts performance, but increases the
+    /// chances of the database surviving a system crash. Without it, each write operation
+    /// still writes its changes to the file, but they are only flushed by [`sync`](Gdbm::sync),
+    /// [`close`](Gdbm::close) or dropping the database.
     ///
     /// By default sync mode is disabled.
     ///
@@ -1268,6 +1354,7 @@ impl Gdbm {
     /// [`ImportMode::Insert`], or a record cannot be stored.
     pub fn import_ascii(&mut self, reader: &mut impl Read, mode: ImportMode) -> Result<DumpInfo> {
         self.check_writable()?;
+        self.check_consistent()?;
         let mut records = ASCIIImportIterator::new(reader)?;
         let mut info = DumpInfo::from_header(&records.header);
         info.count = self.import_records(&mut records, mode)?;
@@ -1332,6 +1419,7 @@ impl Gdbm {
         mode: ImportMode,
     ) -> Result<usize> {
         self.check_writable()?;
+        self.check_consistent()?;
         let mut records = BinaryImportIterator::new(format, reader)?;
         self.import_records(&mut records, mode)
     }
@@ -1390,22 +1478,67 @@ impl Gdbm {
         Ok(())
     }
 
-    // Pop the block at the top of the avail stack, merging its elements into the header avail
-    // table, then free the block itself. Mirrors pop_avail_block() in C GDBM's falloc.c.
-    fn pop_avail_block(&mut self) -> Result<()> {
-        let layout = self.header.layout;
-        let offset = self.header.avail.next_block;
-        let size = AvailBlock::stack_block_size(layout, self.header.avail.sz);
+    // Read and validate the avail stack block at `offset`, returning it and its size in bytes.
+    //
+    // A block's size derives from the size of the header avail table when it was pushed, which
+    // the block records (C push_avail_block: `temp->size = dbf->avail->size`) and which differs
+    // from the current table size if the database has since been converted to or from numsync.
+    // C GDBM sizes blocks by the current table size, so misreads those; see set_numsync().
+    //
+    // The block must lie wholly within allocated space after the header block: C GDBM checks
+    // neither, but the block's own extent is freed when it is popped, so a misplaced block would
+    // put the header (or space beyond the database) on the free list.
+    fn read_stack_block(&self, offset: u64) -> Result<(AvailBlock, u32)> {
+        let header = &self.header;
+        let layout = header.layout;
+        let in_bounds = |size: u32| {
+            offset >= u64::from(header.block_sz)
+                && offset
+                    .checked_add(u64::from(size))
+                    .is_some_and(|end| end <= header.next_block)
+        };
+        let bad_block = |size: u32| Error::BadAvailBlock {
+            offset,
+            size,
+            next_block: header.next_block,
+        };
 
-        self.f.seek(SeekFrom::Start(offset))?;
-        let capacity = AvailBlock::stack_block_capacity(layout, self.header.avail.sz);
-        let block = AvailBlock::from_reader(layout, offset, capacity, &mut self.f)?;
+        // the block's fixed fields, which hold the table size, must be in bounds to be read
+        let fixed = AvailBlock::sizeof(layout, 0);
+        if !in_bounds(fixed) {
+            return Err(bad_block(fixed));
+        }
+        let mut f = &self.f;
+        f.seek(SeekFrom::Start(offset))?;
+        let table_sz = read32(layout.endian, &mut f)?;
+        if !header.avail_capacities().contains(&table_sz) {
+            return Err(Error::BadAvailBlockTable {
+                offset,
+                elems: table_sz,
+            });
+        }
+
+        let size = AvailBlock::stack_block_size(layout, table_sz);
+        if !in_bounds(size) {
+            return Err(bad_block(size));
+        }
+        let capacity = AvailBlock::stack_block_capacity(layout, table_sz);
+        let block = AvailBlock::from_reader_sized(layout, table_sz, offset, capacity, &mut f)?;
         block.validate(
             offset,
             capacity,
-            u64::from(self.header.block_sz),
-            self.header.next_block,
+            u64::from(header.block_sz),
+            header.next_block,
         )?;
+
+        Ok((block, size))
+    }
+
+    // Pop the block at the top of the avail stack, merging its elements into the header avail
+    // table, then free the block itself. Mirrors pop_avail_block() in C GDBM's falloc.c.
+    fn pop_avail_block(&mut self) -> Result<()> {
+        let offset = self.header.avail.next_block;
+        let (block, size) = self.read_stack_block(offset)?;
 
         // Unlink the block before merging, so that any push below links to the remainder of
         // the stack. (C GDBM unlinks afterwards, leaking blocks pushed while merging.)
@@ -1505,20 +1638,39 @@ impl Gdbm {
         Ok(())
     }
 
-    // write out any cached, not-yet-written metadata and data to storage
+    // Write the changed buckets, directory and header to the file, in the order of C GDBM's
+    // _gdbm_end_update. They are not flushed to storage, so the state is Dirty afterwards.
     fn write_dirty(&mut self) -> io::Result<()> {
+        // if this fails, the file holds only part of what memory holds
         self.rw().state = WriteState::Inconsistent;
+        self.rw().unwritten = true;
 
         self.write_buckets()?;
         self.write_dir()?;
         self.write_header()?;
 
-        self.rw().state = WriteState::Clean;
+        self.rw().state = WriteState::Dirty;
+        self.rw().unwritten = false;
 
         Ok(())
     }
 
-    /// Writes all database state to the database file.
+    // Finish a successful update, like C GDBM's _gdbm_end_update: write the metadata it changed
+    // to the file, so that the file is consistent whenever no update is in progress and a crash
+    // of the process loses nothing. In sync mode, also flush to storage (C's GDBM_SYNC).
+    fn end_update(&mut self) -> Result<()> {
+        let rw = *self.rw();
+        if rw.sync {
+            self.sync()
+        } else if rw.batch || rw.state != WriteState::Dirty {
+            Ok(())
+        } else {
+            Ok(self.write_dirty()?)
+        }
+    }
+
+    /// Writes all database state to the database file and flushes it to storage. On a numsync
+    /// database with changes to flush, this increments the numsync counter.
     ///
     /// # Examples
     /// ```
@@ -1528,18 +1680,18 @@ impl Gdbm {
     /// #     let path = tmp_dir.path().join("test");
     /// #     std::panic::catch_unwind(|| {
     /// #         let mut db = gdbm_native::OpenOptions::new().write(true).create(true).open(path).unwrap();
-    /// // Ensure all data is saved ...
+    /// // Ensure all data has reached storage ...
     /// db.sync();
     ///
-    /// // ... otherwise this could cause an inconsistent state.
+    /// // ... otherwise a power failure could lose recent changes.
     /// panic!("pulled the plug");
     /// #     });
     /// # }
     /// ```
     ///
     /// # Errors
-    /// Fails with [`Error::Inconsistent`] after an earlier failed write, or if writing the file
-    /// fails.
+    /// Fails with [`Error::Inconsistent`] if the database [needs
+    /// recovery](Gdbm::needs_recovery), or if writing the file fails.
     pub fn sync(&mut self) -> Result<()> {
         // nothing to write if read-only
         let Some(rw) = self.read_write else {
@@ -1550,9 +1702,10 @@ impl Gdbm {
             WriteState::Inconsistent => Err(Error::Inconsistent),
             WriteState::Dirty => {
                 self.header.increment_numsync();
-                self.write_dirty()
-                    .and_then(|()| self.f.sync_data())
-                    .map_err(Error::Io)
+                self.write_dirty()?;
+                self.f.sync_data()?;
+                self.rw().state = WriteState::Clean;
+                Ok(())
             }
         }
     }
@@ -1615,10 +1768,11 @@ impl Gdbm {
     /// the file fails.
     pub fn remove<K: ToBytesRef + ?Sized>(&mut self, key: &K) -> Result<Option<Vec<u8>>> {
         self.check_writable()?;
+        self.check_consistent()?;
         self.int_remove(key.to_bytes_ref().as_ref())
             .and_then(|old_value| {
-                if old_value.is_some() && self.rw().sync {
-                    self.sync()?;
+                if old_value.is_some() {
+                    self.end_update()?;
                 }
 
                 Ok(old_value)
@@ -1718,22 +1872,29 @@ impl Gdbm {
     /// Fails if the database is read-only ([`Error::ReadOnly`]) or inconsistent after an earlier
     /// failed write ([`Error::Inconsistent`]), if the record is too large, or if reading or writing
     /// the file fails.
-    pub fn insert<V: ToBytesRef + ?Sized, K: ToBytesRef + ?Sized>(
+    pub fn insert<K: ToBytesRef + ?Sized, V: ToBytesRef + ?Sized>(
         &mut self,
         key: &K,
         value: &V,
     ) -> Result<Option<Vec<u8>>> {
         self.check_writable()?;
         let key = key.to_bytes_ref();
+        let value = value.to_bytes_ref();
+
+        // Reject what int_insert() would before removing the existing value, which a failed
+        // insert must leave in place.
+        if self.rw().state == WriteState::Inconsistent {
+            return Err(Error::Inconsistent);
+        }
+        record_size(key.as_ref().len(), value.as_ref().len())?;
+
         self.int_remove(key.as_ref())
             .and_then(|oldvalue| {
-                self.int_insert(key.as_ref(), value.to_bytes_ref().as_ref())
+                self.int_insert(key.as_ref(), value.as_ref())
                     .map(|()| oldvalue)
             })
             .and_then(|oldvalue| {
-                if self.rw().sync {
-                    self.sync()?;
-                }
+                self.end_update()?;
 
                 Ok(oldvalue)
             })
@@ -1779,9 +1940,7 @@ impl Gdbm {
                 .int_insert(key.to_bytes_ref().as_ref(), value.to_bytes_ref().as_ref())
                 .map(|()| None)
                 .and_then(|result| {
-                    if self.rw().sync {
-                        self.sync()?;
-                    }
+                    self.end_update()?;
 
                     Ok(result)
                 }),
@@ -1920,23 +2079,70 @@ impl Gdbm {
             return Ok(());
         }
 
+        // The header avail table changes size, and with it the size of avail stack blocks.
+        // C GDBM (pop_avail_block) sizes every block by the current table size and its
+        // gdbm_convert leaves existing blocks alone, so it misreads them afterwards. Empty the
+        // stack first and free its contents again below, rebuilding it at the new size.
+        let stacked = self.drain_avail_stack()?;
+
         self.rw().state = WriteState::Inconsistent;
 
         self.header
             .convert_numsync(numsync)
             .into_iter()
+            .chain(stacked)
             .try_for_each(|(offset, length)| self.free_record(offset, length))?;
 
         self.rw().state = WriteState::Dirty;
 
-        Ok(())
+        self.end_update()
+    }
+
+    // Empty the avail stack, returning the free extents its blocks listed and the extents of
+    // the blocks themselves. Nothing is changed if a block cannot be read.
+    fn drain_avail_stack(&mut self) -> Result<Vec<(u64, u32)>> {
+        let mut extents = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut next = self.header.avail.next_block;
+        while next != 0 {
+            if !seen.insert(next) {
+                return Err(Error::Corrupt {
+                    description: format!("avail stack loops at {next}"),
+                });
+            }
+            let (block, size) = self.read_stack_block(next)?;
+            extents.extend(block.elems.iter().map(|elem| (elem.addr, elem.sz)));
+            extents.push((next, size));
+            next = block.next_block;
+        }
+
+        if self.header.avail.next_block != 0 {
+            self.header.avail.next_block = 0;
+            self.header.dirty = true;
+        }
+
+        Ok(extents)
     }
 
     /// Compact the database.
     ///
     /// This is an expensive operation that involves creating a new database file with all entries
-    /// from `self` and then copying the new database file over the current one. As a worst case,
-    /// this operation requires free disk space equal to the size of the current database file.
+    /// from `self` and then replacing the current one with it. As a worst case, this operation
+    /// requires free disk space equal to the size of the current database file.
+    ///
+    /// Like C GDBM's `gdbm_reorganize`, the new database is written to a temporary file beside
+    /// the original, flushed to storage, given the original's owner and permissions and renamed
+    /// over it, so that a crash leaves either the old or the new database. The file replaced is
+    /// the one the database was opened from, wherever the current directory is now and with
+    /// symbolic links followed; other hard links to it are left referring to the old contents.
+    /// Only the owner and permission bits are carried over to the new file: as with C GDBM,
+    /// access control lists, extended attributes and security labels (such as SELinux contexts)
+    /// set on the original are not, and the new file gets the defaults for its directory.
+    /// Where that is not possible (a temporary database, a database file that has been moved or
+    /// replaced since it was opened, a directory that cannot be written, an owner or
+    /// permissions that cannot be kept, a locked database on a platform other than Unix), the
+    /// new database is instead copied over the open file in place and flushed, which a crash
+    /// can interrupt.
     ///
     /// # Examples
     /// ```
@@ -1953,55 +2159,195 @@ impl Gdbm {
     /// ```
     ///
     /// # Errors
-    /// Fails if the database is read-only, or cannot be read or rebuilt.
+    /// Fails if the database is read-only, [needs recovery](Gdbm::needs_recovery)
+    /// ([`Error::Inconsistent`]; use [`recover`](Gdbm::recover)), or cannot be read or rebuilt.
     pub fn compact(&mut self) -> Result<()> {
         self.check_writable()?;
-        let mut tmpdb = self.new_like()?;
+        self.check_consistent()?;
+        let (mut tmpdb, rename) = self.new_like()?;
         self.iter::<Vec<u8>, Vec<u8>>().try_for_each(|entry| {
             let (key, value) = entry?;
             tmpdb.insert(&key, &value).map(|_| ())
         })?;
-        self.replace_with(tmpdb)
+        self.replace_with(tmpdb, rename)
     }
 
-    // An empty temporary database with the same format as self.
-    fn new_like(&self) -> Result<Gdbm> {
+    // The path of the database file's own directory entry, where a rebuilt database can be
+    // renamed over it: the location it was opened at with symbolic links resolved, provided
+    // that still names the open file. None for a temporary database, or one whose file has
+    // since been moved, replaced or removed; such a file can only be rewritten in place.
+    fn rename_target(&self) -> Option<std::path::PathBuf> {
+        let path = std::fs::canonicalize(self.location.as_deref()?).ok()?;
+        self.is_at(&path).then_some(path)
+    }
+
+    // Whether path names the open database file.
+    fn is_at(&self, path: &std::path::Path) -> bool {
+        options::is_file_at(&self.f, path).unwrap_or(false)
+    }
+
+    // An empty temporary database with the same format as self, to be filled and passed to
+    // replace_with(). Like C GDBM's gdbm_recover, its file is created beside the database
+    // (`<name>.XXXXXX`) so that it can be renamed over it: the second value returned is that
+    // file's TempPath, which removes it again unless that happens, and the path to rename it
+    // to. If no such file can be created, or the database has no rename_target(), the file is
+    // anonymous and the second value None.
+    fn new_like(&self) -> Result<(Gdbm, Option<(tempfile::TempPath, std::path::PathBuf)>)> {
         let char_sign = self.resolve_char_sign(None);
         let magic = self.magic();
-        let mut tmpdb = OpenOptions::new()
+        let mut options = OpenOptions::new();
+        options
             .char_sign(char_sign)
             .layout(self.layout())
             .endian(magic.endian())
             .numsync(magic.is_numsync())
-            .block_size(BlockSize::Exactly(self.header.block_sz))
-            .tempfile()?;
+            .block_size(BlockSize::Exactly(self.header.block_sz));
+
+        let named = self.rename_target().and_then(|target| {
+            let mut prefix = target.file_name()?.to_os_string();
+            prefix.push(".");
+            let named = tempfile::Builder::new()
+                .prefix(&prefix)
+                .tempfile_in(target.parent()?)
+                .ok()?;
+            Some((named, target))
+        });
+        let (f, rename) = match named {
+            Some((named, target)) => {
+                let (f, temp_path) = named.into_parts();
+                (f, Some((temp_path, target)))
+            }
+            None => (tempfile::tempfile()?, None),
+        };
+
+        let mut tmpdb = Gdbm::create(f, &options, true)?;
         tmpdb.header.numsync = self.header.numsync;
-        Ok(tmpdb)
+        Ok((tmpdb, rename))
     }
 
-    // Replace the contents of self with those of tmpdb.
-    fn replace_with(&mut self, mut tmpdb: Gdbm) -> Result<()> {
+    // Replace the contents of self with those of tmpdb, which new_like() created along with
+    // rename.
+    fn replace_with(
+        &mut self,
+        mut tmpdb: Gdbm,
+        rename: Option<(tempfile::TempPath, std::path::PathBuf)>,
+    ) -> Result<()> {
+        // write out the new database and flush it to storage before it replaces the old one
         tmpdb.sync()?;
+        tmpdb.f.sync_all()?;
+
+        // Renaming relies on open() noticing that the file it locked has been replaced, which
+        // it can only do on Unix: elsewhere a locked database is overwritten in place.
+        let can_rename = cfg!(unix) || !self.locked;
+
+        match rename {
+            // the database file may have been moved or replaced while it was being rebuilt
+            Some((temp_path, target))
+                if can_rename && self.is_at(&target) && self.adopt_metadata(&tmpdb.f) =>
+            {
+                match temp_path.persist(&target) {
+                    Ok(()) => self.become_renamed(tmpdb, &target),
+                    // could not rename (the temporary file is removed when the error is dropped)
+                    Err(_) => self.overwrite_with(&mut tmpdb),
+                }
+            }
+            _ => self.overwrite_with(&mut tmpdb),
+        }?;
+
+        // the file is now a freshly built database
+        self.needs_recovery = false;
+
+        Ok(())
+    }
+
+    // Give new_file, which is to be renamed over the database file, the database file's
+    // permissions, owner and lock (port of C GDBM's gdbm_copy_meta). Returns false if any of
+    // them cannot be kept, in which case the database must be overwritten in place instead.
+    fn adopt_metadata(&self, new_file: &File) -> bool {
+        let adopt = || -> io::Result<()> {
+            let metadata = self.f.metadata()?;
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let new_metadata = new_file.metadata()?;
+                if (new_metadata.uid(), new_metadata.gid()) != (metadata.uid(), metadata.gid()) {
+                    std::os::unix::fs::fchown(
+                        new_file,
+                        Some(metadata.uid()),
+                        Some(metadata.gid()),
+                    )?;
+                }
+            }
+            new_file.set_permissions(metadata.permissions())?;
+
+            // Lock the new file before it becomes visible under the database's name. Nobody
+            // else can hold a lock on a file this process just created under a unique name.
+            if self.locked {
+                new_file.try_lock()?;
+            }
+
+            Ok(())
+        };
+
+        adopt().is_ok()
+    }
+
+    // tmpdb's file has been renamed over the database file at path: take over its file and
+    // contents (port of the end of C GDBM's _gdbm_finish_transfer).
+    fn become_renamed(&mut self, mut tmpdb: Gdbm, path: &std::path::Path) -> Result<()> {
+        std::mem::swap(&mut self.f, &mut tmpdb.f);
+        std::mem::swap(&mut self.header, &mut tmpdb.header);
+        std::mem::swap(&mut self.dir, &mut tmpdb.dir);
+        let cachesize = self.bucket_cache.get_mut().cachesize;
+        self.bucket_cache = RefCell::new(BucketCache::new(cachesize, None));
+        self.rw().state = WriteState::Clean;
+        self.rw().unwritten = false;
+
+        // tmpdb now holds the old, unlinked file: close it (releasing its lock) without
+        // writing anything to it
+        tmpdb.read_write = None;
+        drop(tmpdb);
+
+        // Best effort: make the rename itself durable. (C GDBM does not.)
+        #[cfg(unix)]
+        if let Some(dir) = path.parent()
+            && let Ok(dir) = File::open(dir)
+        {
+            let _ = dir.sync_all();
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+
+        Ok(())
+    }
+
+    // Forget the header, directory and buckets in memory and read them from the file again.
+    fn reload(&mut self) -> Result<()> {
+        (self.header, self.dir) = Self::load(&self.f)?;
+        self.bucket_cache = RefCell::new(BucketCache::new(
+            self.bucket_cache.get_mut().cachesize,
+            None,
+        ));
+
+        Ok(())
+    }
+
+    // Copy tmpdb's file over the database file in place, for when it cannot be renamed over it.
+    fn overwrite_with(&mut self, tmpdb: &mut Gdbm) -> Result<()> {
         tmpdb.f.seek(SeekFrom::Start(0))?;
 
         // Until the new contents are copied and reloaded, the in-memory header, directory and
         // bucket cache do not match the file: refuse writes, and sync (or Drop) writing them.
         self.rw().state = WriteState::Inconsistent;
+        self.rw().unwritten = false;
 
         self.f.seek(SeekFrom::Start(0))?;
         std::io::copy(&mut tmpdb.f, &mut self.f)?;
         self.f.set_len(tmpdb.header.next_block)?;
+        self.f.sync_all()?;
 
-        self.f.seek(SeekFrom::Start(0))?;
-        self.header = Header::from_reader(tmpdb.header.next_block, &mut self.f)?;
-
-        self.f.seek(SeekFrom::Start(self.header.dir_ofs))?;
-        self.dir = Directory::from_reader(self.header.layout, self.header.dir_sz, &mut self.f)?;
-
-        self.bucket_cache = RefCell::new(BucketCache::new(
-            self.bucket_cache.get_mut().cachesize,
-            None,
-        ));
+        self.reload()?;
         // the file now holds a consistent, synced database
         self.rw().state = WriteState::Clean;
 
@@ -2010,9 +2356,13 @@ impl Gdbm {
 
     /// Rebuild the database from whatever records can still be read, like C GDBM's
     /// `gdbm_recover`. Unreadable buckets and records are skipped and counted. With `backup`, the
-    /// database file is first copied to an unused `<path>.bak`, `<path>.bak.1`, ... file.
+    /// database file is first copied to an unused `<path>.bak`, `<path>.bak.1`, ... file. The
+    /// rebuilt database replaces the original as described for [`compact`](Gdbm::compact).
     ///
-    /// This also clears the [`Error::Inconsistent`] state left by a failed write.
+    /// This also clears the [`Error::Inconsistent`] state left by a failed or interrupted write
+    /// (see [`needs_recovery`](Gdbm::needs_recovery)). After an update through this handle
+    /// failed part way, the records are those in the file, which holds the database as of the
+    /// last completed update.
     ///
     /// # Errors
     /// Fails if the database is read-only, `backup` is requested for a temporary database, or
@@ -2025,7 +2375,16 @@ impl Gdbm {
             report.backup = Some(self.backup()?);
         }
 
-        let mut tmpdb = self.new_like()?;
+        // An update that failed part way leaves the header, directory and cached buckets in
+        // memory half changed, while the file holds the database as of the last completed
+        // update: salvage the file. Not if a completed update could not be written, when it is
+        // memory that is whole; nor in batch mode, when the file is only written by sync().
+        let rw = *self.rw();
+        if rw.state == WriteState::Inconsistent && !rw.unwritten && !rw.batch {
+            self.reload()?;
+        }
+
+        let (mut tmpdb, rename) = self.new_like()?;
         let mut seen = std::collections::HashSet::new();
         for index in 0..self.dir.dir.len() {
             if !seen.insert(self.dir.dir[index]) {
@@ -2062,13 +2421,13 @@ impl Gdbm {
             }
         }
 
-        self.replace_with(tmpdb)?;
+        self.replace_with(tmpdb, rename)?;
         Ok(report)
     }
 
-    // Copy the database file to an unused <path>.bak[.N] and return its name.
+    // Copy the database file to an unused <location>.bak[.N] and return its name.
     fn backup(&mut self) -> Result<std::path::PathBuf> {
-        let path = self.path.clone().ok_or_else(|| {
+        let path = self.location.clone().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "temporary databases cannot be backed up",
@@ -2187,7 +2546,10 @@ impl<'a> GDBMIterator<'a> {
                 bucket: 0,
                 element: 0,
             };
-            match db.with_bucket(0, |bucket| bucket.tab.first().unwrap().is_occupied()) {
+            let first = db.check_consistent().and_then(|()| {
+                db.with_bucket(0, |bucket| bucket.tab.first().unwrap().is_occupied())
+            });
+            match first {
                 Ok(true) => Some(Ok(slot)),
                 Ok(false) => Self::next_occupied_slot(db, &slot),
                 Err(e) => Some(Err(e)),

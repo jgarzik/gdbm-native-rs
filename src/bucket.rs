@@ -8,7 +8,7 @@
 // file in the root directory of this project.
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 
 use crate::avail::{self, AvailElem};
@@ -317,37 +317,50 @@ pub struct BucketCache {
     buckets: HashMap<u64, Bucket>,
     // 1st element is MRU
     queue: Vec<u64>,
+    // Offsets of the cached buckets that may be dirty: those inserted dirty or handed out for
+    // modification since clear_dirty(). Lets dirty_list() avoid scanning the whole cache.
+    maybe_dirty: HashSet<u64>,
 }
 
 impl BucketCache {
     pub fn new(cachesize: usize, bucket: Option<(u64, Bucket)>) -> BucketCache {
         let buckets = bucket.into_iter().collect::<HashMap<_, _>>();
         let queue = buckets.keys().copied().collect();
+        let maybe_dirty = buckets
+            .iter()
+            .filter_map(|(offset, bucket)| bucket.dirty.then_some(*offset))
+            .collect();
 
         BucketCache {
             cachesize,
             buckets,
             queue,
+            maybe_dirty,
         }
     }
 
+    // The dirty buckets, in file order.
     pub fn dirty_list(&self) -> Vec<(u64, &Bucket)> {
         let mut dl = self
-            .buckets
+            .maybe_dirty
             .iter()
-            .filter_map(|(offset, bucket)| bucket.dirty.then_some(offset))
-            .copied()
+            .filter_map(|offset| {
+                self.buckets
+                    .get(offset)
+                    .filter(|bucket| bucket.dirty)
+                    .map(|bucket| (*offset, bucket))
+            })
             .collect::<Vec<_>>();
-        dl.sort_unstable();
-        dl.iter()
-            .map(|offset| (*offset, self.buckets.get(offset).unwrap()))
-            .collect()
+        dl.sort_unstable_by_key(|(offset, _)| *offset);
+        dl
     }
 
     pub fn clear_dirty(&mut self) {
-        self.buckets
-            .values_mut()
-            .for_each(|bucket| bucket.dirty = false);
+        for offset in self.maybe_dirty.drain() {
+            if let Some(bucket) = self.buckets.get_mut(&offset) {
+                bucket.dirty = false;
+            }
+        }
     }
 
     pub fn contains(&self, bucket_ofs: u64) -> bool {
@@ -369,6 +382,9 @@ impl BucketCache {
     /// `insert` inserts the [`Bucket`] into the cache and returns the evicted [`Bucket`] if any, and
     /// if it is dirty (needs writing).
     pub fn insert(&mut self, bucket_offset: u64, bucket: Bucket) -> Option<(u64, Bucket)> {
+        if bucket.dirty {
+            self.maybe_dirty.insert(bucket_offset);
+        }
         if self.buckets.insert(bucket_offset, bucket).is_some() {
             None // bucket already in queue, nothing to evict
         } else {
@@ -376,6 +392,8 @@ impl BucketCache {
                 .then_some(())
                 .and_then(|()| self.queue.pop())
                 .and_then(|offset| {
+                    // no longer cached, so no longer this cache's to write
+                    self.maybe_dirty.remove(&offset);
                     self.buckets
                         .remove(&offset)
                         .filter(|bucket| bucket.dirty)
@@ -397,10 +415,11 @@ impl BucketCache {
         self.queue.iter().copied().next()
     }
 
+    // The current bucket, for modification: it is assumed to become dirty.
     pub fn current_bucket_mut(&mut self) -> Option<&mut Bucket> {
-        self.queue
-            .first()
-            .map(|offset| self.buckets.get_mut(offset).unwrap())
+        let offset = *self.queue.first()?;
+        self.maybe_dirty.insert(offset);
+        self.buckets.get_mut(&offset)
     }
 }
 
@@ -540,5 +559,72 @@ mod test {
                 .ok_or_else(|| format!("{}: expected {}", test.name, test.expected))
         })
         .unwrap();
+    }
+
+    // dirty_list() finds dirty buckets however they became dirty, in file order, and
+    // clear_dirty() resets them.
+    #[test]
+    fn cache_dirty_list() {
+        let clean = |offset| {
+            let mut bucket = Bucket::new(0, 4, vec![]);
+            bucket.dirty = false;
+            (offset, bucket)
+        };
+        let offsets = |cache: &BucketCache| {
+            cache
+                .dirty_list()
+                .iter()
+                .map(|(offset, _)| *offset)
+                .collect::<Vec<_>>()
+        };
+
+        // created with a dirty bucket
+        let mut cache = BucketCache::new(8, Some((300, Bucket::new(0, 4, vec![]))));
+        assert_eq!(offsets(&cache), [300]);
+
+        // inserted clean and dirty
+        let (offset, bucket) = clean(200);
+        assert!(cache.insert(offset, bucket).is_none());
+        assert!(cache.insert(100, Bucket::new(0, 4, vec![])).is_none());
+        assert_eq!(offsets(&cache), [100, 300]);
+
+        cache.clear_dirty();
+        assert_eq!(offsets(&cache), Vec::<u64>::new());
+
+        // modified through the current bucket
+        cache.set_current(200);
+        cache.current_bucket_mut().unwrap().free(4096, 100);
+        assert_eq!(offsets(&cache), [200]);
+
+        // handed out for modification but left unchanged
+        cache.clear_dirty();
+        cache.set_current(300);
+        assert!(cache.current_bucket_mut().unwrap().allocate(100).is_none());
+        assert_eq!(offsets(&cache), Vec::<u64>::new());
+
+        // evicted while dirty: returned to the caller, no longer listed
+        let mut cache = BucketCache::new(1, Some((300, Bucket::new(0, 4, vec![]))));
+        assert!(cache.insert(100, clean(100).1).is_some());
+        assert_eq!(offsets(&cache), Vec::<u64>::new());
+    }
+
+    // Evicted buckets are forgotten: the set of possibly dirty offsets cannot outgrow the cache,
+    // however many dirty buckets pass through it between clear_dirty() calls (compact() and
+    // recover() fill a database without clearing).
+    #[test]
+    fn cache_dirty_tracking_is_bounded() {
+        let mut cache = BucketCache::new(4, None);
+        for offset in (1..=1000).map(|n| n * 512) {
+            let _ = cache.insert(offset, Bucket::new(0, 4, vec![]));
+            assert!(cache.maybe_dirty.len() <= 4, "{}", cache.maybe_dirty.len());
+        }
+        assert_eq!(cache.dirty_list().len(), 4);
+
+        // a bucket that is evicted, then cached again clean, is not listed
+        let mut clean = Bucket::new(0, 4, vec![]);
+        clean.dirty = false;
+        let _ = cache.insert(512, clean);
+        assert_eq!(cache.dirty_list().len(), 3);
+        assert!(cache.dirty_list().iter().all(|(offset, _)| *offset != 512));
     }
 }
