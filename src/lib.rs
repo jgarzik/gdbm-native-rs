@@ -247,8 +247,10 @@ pub struct Gdbm {
 
     // None if opened read-only
     read_write: Option<WriteMode>,
-    // None for temporary databases
+    // as given when opening; None for temporary databases
     pub(crate) path: Option<std::path::PathBuf>,
+    // path made absolute when opening, so that it survives a change of current directory
+    pub(crate) location: Option<std::path::PathBuf>,
     // whether the database file is locked
     pub(crate) locked: bool,
     // whether the file was found to need recovery when opened
@@ -370,6 +372,7 @@ impl Gdbm {
             bucket_cache: RefCell::new(bucket_cache),
             char_sign: Cell::new(open_options.char_sign),
             path: None,
+            location: None,
             locked: false,
             needs_recovery,
             read_write: writable.then_some(WriteMode {
@@ -1222,6 +1225,7 @@ impl Gdbm {
             bucket_cache: RefCell::new(bucket_cache),
             char_sign: Cell::new(open_options.char_sign),
             path: None,
+            location: None,
             locked: false,
             needs_recovery: false,
             read_write: Some(WriteMode {
@@ -2072,12 +2076,14 @@ impl Gdbm {
     ///
     /// Like C GDBM's `gdbm_reorganize`, the new database is written to a temporary file beside
     /// the original, flushed to storage, given the original's owner and permissions and renamed
-    /// over it, so that a crash leaves either the old or the new database. Note that this
-    /// replaces a symbolic link at the database's path with the file, and leaves other hard
-    /// links referring to the old contents. Where that is not possible (a temporary database,
-    /// a directory that cannot be written, an owner that cannot be kept, a locked database on
-    /// a platform other than Unix), the new database is instead copied over the original in
-    /// place and flushed, which a crash can interrupt.
+    /// over it, so that a crash leaves either the old or the new database. The file replaced is
+    /// the one the database was opened from, wherever the current directory is now and with
+    /// symbolic links followed; other hard links to it are left referring to the old contents.
+    /// Where that is not possible (a temporary database, a database file that has been moved or
+    /// replaced since it was opened, a directory that cannot be written, an owner or
+    /// permissions that cannot be kept, a locked database on a platform other than Unix), the
+    /// new database is instead copied over the open file in place and flushed, which a crash
+    /// can interrupt.
     ///
     /// # Examples
     /// ```
@@ -2097,20 +2103,35 @@ impl Gdbm {
     /// Fails if the database is read-only, or cannot be read or rebuilt.
     pub fn compact(&mut self) -> Result<()> {
         self.check_writable()?;
-        let (mut tmpdb, temp_path) = self.new_like()?;
+        let (mut tmpdb, rename) = self.new_like()?;
         self.iter::<Vec<u8>, Vec<u8>>().try_for_each(|entry| {
             let (key, value) = entry?;
             tmpdb.insert(&key, &value).map(|_| ())
         })?;
-        self.replace_with(tmpdb, temp_path)
+        self.replace_with(tmpdb, rename)
+    }
+
+    // The path of the database file's own directory entry, where a rebuilt database can be
+    // renamed over it: the location it was opened at with symbolic links resolved, provided
+    // that still names the open file. None for a temporary database, or one whose file has
+    // since been moved, replaced or removed; such a file can only be rewritten in place.
+    fn rename_target(&self) -> Option<std::path::PathBuf> {
+        let path = std::fs::canonicalize(self.location.as_deref()?).ok()?;
+        self.is_at(&path).then_some(path)
+    }
+
+    // Whether path names the open database file.
+    fn is_at(&self, path: &std::path::Path) -> bool {
+        options::is_file_at(&self.f, path).unwrap_or(false)
     }
 
     // An empty temporary database with the same format as self, to be filled and passed to
     // replace_with(). Like C GDBM's gdbm_recover, its file is created beside the database
-    // (`<name>.XXXXXX`) so that it can be renamed over it; the returned TempPath removes the
-    // file again unless that happens. If no such file can be created, or the database has no
-    // path, the file is anonymous and there is no TempPath.
-    fn new_like(&self) -> Result<(Gdbm, Option<tempfile::TempPath>)> {
+    // (`<name>.XXXXXX`) so that it can be renamed over it: the second value returned is that
+    // file's TempPath, which removes it again unless that happens, and the path to rename it
+    // to. If no such file can be created, or the database has no rename_target(), the file is
+    // anonymous and the second value None.
+    fn new_like(&self) -> Result<(Gdbm, Option<(tempfile::TempPath, std::path::PathBuf)>)> {
         let char_sign = self.resolve_char_sign(None);
         let magic = self.magic();
         let mut options = OpenOptions::new();
@@ -2121,37 +2142,34 @@ impl Gdbm {
             .numsync(magic.is_numsync())
             .block_size(BlockSize::Exactly(self.header.block_sz));
 
-        let named = self.path.as_deref().and_then(|path| {
-            let dir = path
-                .parent()
-                .filter(|dir| !dir.as_os_str().is_empty())
-                .unwrap_or(std::path::Path::new("."));
-            let mut prefix = path.file_name()?.to_os_string();
+        let named = self.rename_target().and_then(|target| {
+            let mut prefix = target.file_name()?.to_os_string();
             prefix.push(".");
-            tempfile::Builder::new()
+            let named = tempfile::Builder::new()
                 .prefix(&prefix)
-                .tempfile_in(dir)
-                .ok()
+                .tempfile_in(target.parent()?)
+                .ok()?;
+            Some((named, target))
         });
-        let (f, temp_path) = match named {
-            Some(named) => {
+        let (f, rename) = match named {
+            Some((named, target)) => {
                 let (f, temp_path) = named.into_parts();
-                (f, Some(temp_path))
+                (f, Some((temp_path, target)))
             }
             None => (tempfile::tempfile()?, None),
         };
 
         let mut tmpdb = Gdbm::create(f, &options, true)?;
         tmpdb.header.numsync = self.header.numsync;
-        Ok((tmpdb, temp_path))
+        Ok((tmpdb, rename))
     }
 
     // Replace the contents of self with those of tmpdb, which new_like() created along with
-    // temp_path.
+    // rename.
     fn replace_with(
         &mut self,
         mut tmpdb: Gdbm,
-        temp_path: Option<tempfile::TempPath>,
+        rename: Option<(tempfile::TempPath, std::path::PathBuf)>,
     ) -> Result<()> {
         // write out the new database and flush it to storage before it replaces the old one
         tmpdb.sync()?;
@@ -2161,10 +2179,13 @@ impl Gdbm {
         // it can only do on Unix: elsewhere a locked database is overwritten in place.
         let can_rename = cfg!(unix) || !self.locked;
 
-        match (temp_path, self.path.clone()) {
-            (Some(temp_path), Some(path)) if can_rename && self.adopt_metadata(&tmpdb.f) => {
-                match temp_path.persist(&path) {
-                    Ok(()) => self.become_renamed(tmpdb, &path),
+        match rename {
+            // the database file may have been moved or replaced while it was being rebuilt
+            Some((temp_path, target))
+                if can_rename && self.is_at(&target) && self.adopt_metadata(&tmpdb.f) =>
+            {
+                match temp_path.persist(&target) {
+                    Ok(()) => self.become_renamed(tmpdb, &target),
                     // could not rename (the temporary file is removed when the error is dropped)
                     Err(_) => self.overwrite_with(&mut tmpdb),
                 }
@@ -2228,15 +2249,10 @@ impl Gdbm {
 
         // Best effort: make the rename itself durable. (C GDBM does not.)
         #[cfg(unix)]
-        if let Some(dir) = path.parent() {
-            let dir = if dir.as_os_str().is_empty() {
-                std::path::Path::new(".")
-            } else {
-                dir
-            };
-            if let Ok(dir) = File::open(dir) {
-                let _ = dir.sync_all();
-            }
+        if let Some(dir) = path.parent()
+            && let Ok(dir) = File::open(dir)
+        {
+            let _ = dir.sync_all();
         }
         #[cfg(not(unix))]
         let _ = path;
@@ -2292,7 +2308,7 @@ impl Gdbm {
             report.backup = Some(self.backup()?);
         }
 
-        let (mut tmpdb, temp_path) = self.new_like()?;
+        let (mut tmpdb, rename) = self.new_like()?;
         let mut seen = std::collections::HashSet::new();
         for index in 0..self.dir.dir.len() {
             if !seen.insert(self.dir.dir[index]) {
@@ -2329,13 +2345,13 @@ impl Gdbm {
             }
         }
 
-        self.replace_with(tmpdb, temp_path)?;
+        self.replace_with(tmpdb, rename)?;
         Ok(report)
     }
 
-    // Copy the database file to an unused <path>.bak[.N] and return its name.
+    // Copy the database file to an unused <location>.bak[.N] and return its name.
     fn backup(&mut self) -> Result<std::path::PathBuf> {
-        let path = self.path.clone().ok_or_else(|| {
+        let path = self.location.clone().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "temporary databases cannot be backed up",

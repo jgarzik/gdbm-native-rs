@@ -71,7 +71,7 @@ pub struct OpenOptions {
 }
 
 // Whether path still names the open file f, where the platform can tell.
-fn is_file_at(f: &std::fs::File, path: &std::path::Path) -> Result<bool> {
+pub(crate) fn is_file_at(f: &std::fs::File, path: &std::path::Path) -> Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -263,6 +263,7 @@ impl OpenOptions {
             Gdbm::open(f, self, writable)
         }?;
         db.path = Some(path.as_ref().to_path_buf());
+        db.location = std::path::absolute(path.as_ref()).ok();
         db.locked = self.lock;
         Ok(db)
     }

@@ -210,3 +210,109 @@ fn compact_in_read_only_directory() {
     db.close().unwrap();
     assert_filled(&OpenOptions::new().open(&path).unwrap());
 }
+
+#[test]
+#[cfg(unix)]
+// Bug: compact() and recover() renamed the rebuilt database to the path given when opening. If
+// the database file had since been moved, that put the new database where the file used to be,
+// replacing whatever was there now, and left the handle using it instead of the moved file.
+fn compact_after_the_file_was_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let moved = dir.path().join("moved");
+    let mut db = fill(&path, &OpenOptions::new());
+    let before = std::fs::metadata(&path).unwrap();
+
+    // the path now names an unrelated file
+    std::fs::rename(&path, &moved).unwrap();
+    std::fs::write(&path, "unrelated").unwrap();
+    db.compact().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"unrelated");
+    assert_eq!(file_names(dir.path()), ["db", "moved"]);
+    assert!(std::fs::metadata(&moved).unwrap().len() < before.len());
+    assert_filled(&db);
+
+    // the path names nothing
+    std::fs::remove_file(&path).unwrap();
+    db.insert("after", "compaction").unwrap();
+    assert_eq!(db.recover(false).unwrap().recovered_keys, 501);
+    assert_eq!(file_names(dir.path()), ["moved"]);
+    db.remove("after").unwrap();
+    db.close().unwrap();
+
+    let db = OpenOptions::new().open(&moved).unwrap();
+    assert_filled(&db);
+    db.verify().unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+// Bug: a database opened through a symbolic link had the link, not the file it names, replaced
+// by the rebuilt database: the original file was left behind with the old contents.
+fn compact_through_a_symlink() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    let link = dir.path().join("link");
+    fill(&real, &OpenOptions::new()).close().unwrap();
+    let before = std::fs::metadata(&real).unwrap();
+    std::os::unix::fs::symlink("real", &link).unwrap();
+
+    let mut db = OpenOptions::new().write(true).open(&link).unwrap();
+    db.compact().unwrap();
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(file_names(dir.path()), ["link", "real"]);
+    let after = std::fs::metadata(&real).unwrap();
+    assert!(after.len() < before.len());
+    // replaced by rename, not rewritten in place
+    assert_ne!(after.ino(), before.ino());
+    assert_filled(&db);
+    db.close().unwrap();
+
+    assert_filled(&OpenOptions::new().open(&real).unwrap());
+    assert_filled(&OpenOptions::new().open(&link).unwrap());
+}
+
+#[test]
+#[cfg(unix)]
+// Bug: for a database opened by relative path, compact() and recover() resolved that path
+// against the current directory at the time of the call, not of the open, so after a change of
+// directory the rebuilt database (and recover()'s backup) landed in the wrong directory.
+//
+// This changes the process's current directory: no test in this file may rely on it.
+fn compact_after_changing_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    fill(&path, &OpenOptions::new()).close().unwrap();
+    let before = std::fs::metadata(&path).unwrap();
+    std::fs::write(elsewhere.path().join("db"), "unrelated").unwrap();
+
+    let original = std::env::current_dir().unwrap();
+    std::env::set_current_dir(dir.path()).unwrap();
+    let db = OpenOptions::new().write(true).open("db");
+    std::env::set_current_dir(elsewhere.path()).unwrap();
+    let result = db.and_then(|mut db| {
+        db.compact()?;
+        let report = db.recover(true)?;
+        Ok((db, report))
+    });
+    std::env::set_current_dir(original).unwrap();
+    let (db, report) = result.unwrap();
+
+    assert_eq!(db.path(), Some(std::path::Path::new("db")));
+    assert_eq!(file_names(elsewhere.path()), ["db"]);
+    assert_eq!(
+        std::fs::read(elsewhere.path().join("db")).unwrap(),
+        b"unrelated"
+    );
+    assert_eq!(file_names(dir.path()), ["db", "db.bak"]);
+    let backup = report.backup.unwrap();
+    assert!(backup.is_absolute(), "{backup:?}");
+    assert_eq!(backup.file_name().unwrap(), "db.bak");
+    assert!(std::fs::metadata(&path).unwrap().len() < before.len());
+    assert_filled(&db);
+    db.close().unwrap();
+    assert_filled(&OpenOptions::new().open(&path).unwrap());
+}
