@@ -1145,8 +1145,8 @@ impl Gdbm {
         writeln!(w, "size {}", self.header.dir_sz)?;
         writeln!(w, "bits {}", self.header.dir_bits)?;
 
-        for n in 0..self.dir.dir.len() {
-            writeln!(w, "{n}: {}", self.dir.dir[n])?;
+        for (n, offset) in self.dir.dir.iter().enumerate() {
+            writeln!(w, "{n}: {offset}")?;
         }
 
         Ok(())
