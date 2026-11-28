@@ -20,7 +20,10 @@ pub enum Error {
         /// Maximum file size.
         maximum: u64,
     },
-    /// Database may be inconsistent since an earlier error. Writes are disabled.
+    /// The database may be inconsistent: an earlier write failed part way, or the database was
+    /// not closed properly after an interrupted one. Writes are disabled until
+    /// [`Gdbm::recover`](crate::Gdbm::recover) rebuilds it; see
+    /// [`Gdbm::needs_recovery`](crate::Gdbm::needs_recovery).
     Inconsistent,
     /// The database file is locked by another user.
     Locked,
@@ -124,13 +127,6 @@ pub enum Error {
         minimum: u32,
         /// Maximum is `i32::MAX`.
         maximum: u32,
-    },
-    /// Next block offset in header is less than file size.
-    BadHeaderNextBlock {
-        /// Next block from header.
-        next_block: u64,
-        /// Database file size.
-        file_size: u64,
     },
     /// Directory offset + size in header puts it outside the file.
     BadHeaderDirectoryOffset {
@@ -238,7 +234,7 @@ impl Display for Error {
             ),
             Error::Inconsistent => write!(
                 f,
-                "database may be inconsistent after an earlier error; writes are disabled"
+                "database needs recovery after a failed or interrupted write; writes are disabled"
             ),
             Error::Locked => write!(f, "database is locked by another user"),
             Error::Corrupt { description } => write!(f, "corrupt database: {description}"),
@@ -312,14 +308,6 @@ impl Display for Error {
             } => write!(
                 f,
                 "corrupt database header: block size {size} is outside {minimum}..={maximum}"
-            ),
-            Error::BadHeaderNextBlock {
-                next_block,
-                file_size,
-            } => write!(
-                f,
-                "corrupt database header: end of allocated space {next_block} is before the \
-                 end of the file {file_size}"
             ),
             Error::BadHeaderDirectoryOffset {
                 offset,

@@ -130,7 +130,7 @@ impl OpenOptions {
     }
 
     /// Sync mode (default `false`) flushes data to disk after every database update. It improves
-    /// the chances of surviving a crash, at the expense of performance. See
+    /// the chances of surviving a system crash, at the expense of performance. See
     /// [`Gdbm::set_sync`](crate::Gdbm::set_sync).
     pub fn sync(&mut self, sync: bool) -> &mut Self {
         self.sync = sync;
@@ -258,7 +258,7 @@ impl OpenOptions {
         };
 
         let mut db = if self.create && f.metadata()?.len() == 0 {
-            Gdbm::create(f, self)
+            Gdbm::create(f, self, false)
         } else {
             Gdbm::open(f, self, writable)
         }?;
@@ -289,6 +289,7 @@ impl OpenOptions {
     /// # }
     /// ```
     pub fn tempfile(&self) -> Result<Gdbm> {
-        Gdbm::create(tempfile::tempfile()?, self)
+        // nothing can open the file after a crash, so its metadata need not be kept current
+        Gdbm::create(tempfile::tempfile()?, self, true)
     }
 }

@@ -167,12 +167,8 @@ impl Header {
             });
         }
 
-        if self.next_block < file_size {
-            return Err(Error::BadHeaderNextBlock {
-                next_block: self.next_block,
-                file_size,
-            });
-        }
+        // next_block is not compared with the file size: free space may lie beyond the end of
+        // a shorter file, and a longer file needs recovery but can be opened (see Gdbm::open).
 
         if self
             .dir_ofs
