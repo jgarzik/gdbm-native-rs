@@ -199,13 +199,18 @@ impl OpenOptions {
         self
     }
 
-    // Lock f, shared or exclusive, unless locking is disabled.
-    fn lock_file(&self, f: &std::fs::File, exclusive: bool) -> Result<()> {
+    // Lock f, shared or exclusive, unless locking is disabled. Waits for the lock until
+    // `deadline`, if there is one.
+    fn lock_file(
+        &self,
+        f: &std::fs::File,
+        exclusive: bool,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<()> {
         if !self.lock {
             return Ok(());
         }
 
-        let deadline = self.lock_wait.map(|wait| std::time::Instant::now() + wait);
         loop {
             let result = if exclusive {
                 f.try_lock()
@@ -228,6 +233,37 @@ impl OpenOptions {
         }
     }
 
+    // Open the database file with `open` and lock it, shared or exclusive.
+    //
+    // compact() and recover() replace the database file by renaming a new one over it, so the
+    // file opened may no longer be the database by the time its lock is granted (the lock is
+    // released when the replaced file is closed). Open again until the locked file is the one
+    // the database's path names, which `is_current` tells.
+    //
+    // Both are bounded. The lock_wait timeout covers all the attempts together. And after
+    // REOPEN_LIMIT attempts the file last opened and locked is used regardless: a filesystem
+    // that does not report stable file identities (some FUSE and network filesystems) never
+    // passes `is_current`, and its databases must still open, as they did before this check.
+    pub(crate) fn open_locked(
+        &self,
+        exclusive: bool,
+        mut open: impl FnMut() -> std::io::Result<std::fs::File>,
+        is_current: impl Fn(&std::fs::File) -> Result<bool>,
+    ) -> Result<std::fs::File> {
+        const REOPEN_LIMIT: usize = 8;
+
+        let deadline = self.lock_wait.map(|wait| std::time::Instant::now() + wait);
+        let mut attempt = 1;
+        loop {
+            let f = open()?;
+            self.lock_file(&f, exclusive, deadline)?;
+            if !self.lock || attempt >= REOPEN_LIMIT || is_current(&f)? {
+                return Ok(f);
+            }
+            attempt += 1;
+        }
+    }
+
     /// Open the database at `path` with these options.
     ///
     /// # Errors
@@ -245,17 +281,11 @@ impl OpenOptions {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(mode);
         }
-        // compact() and recover() replace the database file by renaming a new one over it, so
-        // the file opened here may no longer be the database by the time its lock is granted
-        // (the lock is released when the replaced file is closed). Open the path again until
-        // the locked file is the one the path names.
-        let f = loop {
-            let f = options.open(&path)?;
-            self.lock_file(&f, writable)?;
-            if !self.lock || is_file_at(&f, path.as_ref())? {
-                break f;
-            }
-        };
+        let f = self.open_locked(
+            writable,
+            || options.open(&path),
+            |f| is_file_at(f, path.as_ref()),
+        )?;
 
         let mut db = if self.create && f.metadata()?.len() == 0 {
             Gdbm::create(f, self, false)

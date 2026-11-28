@@ -685,3 +685,29 @@ fn file_that_cannot_adopt_metadata_is_not_an_error() {
     let unchangeable = std::fs::File::open("/proc/self/stat").unwrap();
     assert!(!db.adopt_metadata(&unchangeable));
 }
+
+// Bug: open() re-opened the database file for as long as the file it had locked was not the one
+// at the database's path. On a filesystem that does not report stable file identities that is
+// never the case, and open() never returned.
+#[test]
+fn open_stops_reopening_a_file_that_never_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    std::fs::write(&path, "").unwrap();
+
+    let opens = std::cell::Cell::new(0);
+    let mut options = OpenOptions::new();
+    options.lock_wait(std::time::Duration::from_secs(60));
+    options
+        .open_locked(
+            false,
+            || {
+                opens.set(opens.get() + 1);
+                assert!(opens.get() <= 1000, "open() does not give up");
+                std::fs::File::open(&path)
+            },
+            |_| Ok(false),
+        )
+        .unwrap();
+    assert_eq!(opens.get(), 8);
+}
