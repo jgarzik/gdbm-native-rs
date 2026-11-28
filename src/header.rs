@@ -126,28 +126,9 @@ impl Header {
             header.next_block,
         )?;
 
-        // The top block of the avail stack, if any, must lie within allocated space after the
-        // header block; Gdbm::read_stack_block() checks each block as it is read. Its size
-        // depends on the table size it records, so allow for the smaller.
-        let stack_offset = header.avail.next_block;
-        let stack_size = header
-            .avail_capacities()
-            .map(|table_sz| AvailBlock::stack_block_size(layout, table_sz))
-            .into_iter()
-            .min()
-            .unwrap();
-        if stack_offset != 0
-            && (stack_offset < u64::from(header.block_sz)
-                || stack_offset
-                    .checked_add(u64::from(stack_size))
-                    .is_none_or(|end| end > header.next_block))
-        {
-            return Err(Error::BadAvailBlock {
-                offset: stack_offset,
-                size: stack_size,
-                next_block: header.next_block,
-            });
-        }
+        // The avail stack (header.avail.next_block) is not checked here, as in C GDBM: only an
+        // allocation that pops it reads it, and Gdbm::read_stack_block() checks each block
+        // then. A database with a damaged stack can still be read and recovered.
 
         Ok(header)
     }

@@ -334,10 +334,24 @@ fn avail_stack_block_inside_header_is_rejected() {
             matches!(result, Err(Error::BadAvailBlock { .. })),
             "offset {offset}: {result:?}"
         );
-        // nothing was written
-        let mut expected = good.clone();
-        expected[AVAIL_NEXT_BLOCK..AVAIL_NEXT_BLOCK + 8].copy_from_slice(&offset.to_le_bytes());
-        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        // the block was not popped, and the records stored before it was needed are intact
+        let file = std::fs::read(&path).unwrap();
+        assert_eq!(
+            file[AVAIL_NEXT_BLOCK..AVAIL_NEXT_BLOCK + 8],
+            offset.to_le_bytes()
+        );
+        let db = OpenOptions::new().open(&path).unwrap();
+        assert!(!db.needs_recovery());
+        let len = db.len().unwrap();
+        assert!((1..=100).contains(&len), "{len}");
+        assert_eq!(
+            db.get::<_, String>("key").unwrap().as_deref(),
+            Some("value")
+        );
+        assert_eq!(
+            db.iter::<String, String>().filter_map(Result::ok).count(),
+            len
+        );
     }
 }
 
@@ -363,4 +377,51 @@ fn directory_entries_are_checked_against_bucket_size() {
         matches!(result, Err(Error::BadDirectory { .. })),
         "{result:?}"
     );
+}
+
+#[test]
+// Bug: opening rejected a database whose avail stack head lies outside the database, although
+// only an allocation that pops the stack ever reads it: the records could not be read, nor the
+// database recovered. (C GDBM does not check the stack head when opening either.)
+fn bad_avail_stack_head_does_not_prevent_open() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut db = create(&path, false);
+    db.insert("key", "value").unwrap();
+    db.close().unwrap();
+
+    // inside the header, and beyond the end of the database
+    for offset in [8u64, 1 << 40] {
+        patch(&path, AVAIL_NEXT_BLOCK, &offset.to_le_bytes());
+
+        let db = OpenOptions::new().open(&path).unwrap();
+        assert!(!db.needs_recovery());
+        assert_eq!(
+            db.get::<_, String>("key").unwrap().as_deref(),
+            Some("value")
+        );
+        assert_eq!(db.len().unwrap(), 1);
+        // ... but the damage is reported
+        let result = db.verify();
+        assert!(
+            matches!(result, Err(Error::BadAvailBlock { .. })),
+            "offset {offset}: {result:?}"
+        );
+        drop(db);
+
+        let mut db = OpenOptions::new().write(true).open(&path).unwrap();
+        assert_eq!(db.recover(false).unwrap().recovered_keys, 1);
+        db.verify().unwrap();
+        db.insert("another key", "another value").unwrap();
+        db.close().unwrap();
+
+        let db = OpenOptions::new().open(&path).unwrap();
+        db.verify().unwrap();
+        assert_eq!(db.len().unwrap(), 2);
+        drop(db);
+
+        let mut db = OpenOptions::new().write(true).open(&path).unwrap();
+        db.remove("another key").unwrap();
+        db.close().unwrap();
+    }
 }
