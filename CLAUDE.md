@@ -3,7 +3,7 @@
 Pure-Rust GDBM; on-disk compatible with GNU GDBM 1.23 (C).
 
 ## Rules
-- Pre-1.0 (0.9.0), no external users: change API freely, no compat shims. Keep `~/repo/gdbmtool-rs` (sole consumer; git dep, `diagnostic` feature) building. History is git; no changelog file.
+- Pre-1.0 (0.9.0), no external users: change API freely, no compat shims. Keep `~/repo/gdbmtool-rs` (sole consumer; crates.io dep `gdbm-native = "0.9"`, `diagnostic` feature) building: a plain build there does not see local changes, so check a scratch copy with `--config 'patch.crates-io.gdbm-native.path="..."'`. History is git; no changelog file.
 - Never push, never open PRs, never install anything or touch the Rust toolchain (`rustup`, `cross`): ask the user.
 - On-disk behaviour must match C GDBM. Port from C source (`src/falloc.c`, `avail.c`, `findkey.c`, `gdbmopen.c`), not memory; verify with real libgdbm.
 - File/dump contents are untrusted: checked/saturating math, validate before use, never allocate a claimed length.
