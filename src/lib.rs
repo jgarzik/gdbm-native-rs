@@ -1247,9 +1247,15 @@ impl Gdbm {
             });
         }
 
+        // As C GDBM (gdbmopen.c): block 0 is the header, block 1 the directory, block 2 the
+        // only bucket, and block 3 is free space recorded in that bucket's avail table.
         let header = Header::new(block_size, layout, dir_bits, open_options.numsync);
-        let bucket = Bucket::new(0, header.bucket_elems as usize, vec![]);
-        let bucket_offset = header.next_block - u64::from(block_size);
+        let bucket_offset = u64::from(block_size) * 2;
+        let free = AvailElem {
+            addr: u64::from(block_size) * 3,
+            sz: block_size,
+        };
+        let bucket = Bucket::new(0, header.bucket_elems as usize, vec![free]);
         let dir = Directory::new(vec![bucket_offset; 1 << header.dir_bits]);
 
         let bucket_cache = {

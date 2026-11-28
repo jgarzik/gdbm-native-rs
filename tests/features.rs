@@ -220,3 +220,54 @@ fn new_database_bucket_size_is_block_size() {
         }
     }
 }
+
+#[test]
+// A new, empty database is byte for byte what C GDBM creates: four blocks (header, directory,
+// the first bucket, and a free block recorded in that bucket's free space table).
+//
+// Bug: new databases were three blocks long, without the free block.
+fn new_database_is_what_c_gdbm_creates() {
+    use gdbm_native::Endian;
+
+    let dir = tempdir().unwrap();
+    for (flavor, layout, endian) in [
+        ("le64", Layout::Off64Align8, Endian::Little),
+        ("be64", Layout::Off64Align8, Endian::Big),
+        ("le32", Layout::Off64Align4, Endian::Little),
+        ("be32", Layout::Off64Align8, Endian::Big),
+    ] {
+        for numsync in [false, true] {
+            let fixture = format!("empty.db.{flavor}{}", if numsync { ".numsync" } else { "" });
+            let expected = std::fs::read(
+                [env!("CARGO_MANIFEST_DIR"), "tests/data", &fixture]
+                    .iter()
+                    .collect::<std::path::PathBuf>(),
+            )
+            .unwrap();
+            assert_eq!(expected.len(), 4 * 512, "{fixture}");
+
+            let path = dir.path().join(&fixture);
+            let db = OpenOptions::new()
+                .create(true)
+                // not locked, so that the file can be read while open on any platform
+                .lock(false)
+                .layout(layout)
+                .endian(endian)
+                .numsync(numsync)
+                .block_size(gdbm_native::BlockSize::Exactly(512))
+                .open(&path)
+                .unwrap();
+            db.verify().unwrap();
+
+            // As written by creating it: syncing or closing a numsync database counts a sync
+            // in its header, which C GDBM's gdbm_close (used for the fixtures) does not.
+            let created = std::fs::read(&path).unwrap();
+            db.close().unwrap();
+            assert_eq!(created.len(), expected.len(), "{fixture}");
+            let differing = (0..created.len())
+                .filter(|&at| created[at] != expected[at])
+                .collect::<Vec<_>>();
+            assert!(differing.is_empty(), "{fixture}: bytes {differing:?}");
+        }
+    }
+}

@@ -61,7 +61,8 @@ impl Header {
             // and elements may not fill it.
             bucket_sz: block_size,
             bucket_elems,
-            next_block: u64::from(block_size) * 3,
+            // header, directory, first bucket and a free block: see Gdbm::create()
+            next_block: u64::from(block_size) * 4,
             avail: AvailBlock::new(avail_elems, 0, vec![]),
             dirty: true,
             layout,

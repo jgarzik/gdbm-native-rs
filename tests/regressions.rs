@@ -364,11 +364,12 @@ fn directory_entries_are_checked_against_bucket_size() {
     let path = dir.path().join("db");
     create(&path, false).close().unwrap();
     let file = std::fs::read(&path).unwrap();
-    // the only bucket is the last block of the database
-    assert_eq!(u64_at(&file, NEXT_BLOCK), 3 * 512);
+    // the only bucket is the third of the database's four blocks
+    assert_eq!(u64_at(&file, NEXT_BLOCK), 4 * 512);
     assert_eq!(u64_at(&file, u64_at(&file, DIR_OFS)), 2 * 512);
 
-    let bucket_sz = 1024u32;
+    // ... so a bucket of three blocks would end beyond the database
+    let bucket_sz = 3 * 512u32;
     let elems = (bucket_sz - BUCKET_ELEMS as u32) / ELEM_SIZE as u32;
     patch(&path, BUCKET_SZ, &bucket_sz.to_le_bytes());
     patch(&path, BUCKET_ELEMS_FIELD, &elems.to_le_bytes());
