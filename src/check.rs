@@ -681,8 +681,15 @@ fn file_that_cannot_adopt_metadata_is_not_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let db = create(&dir.path().join("test.db"));
 
-    // the kernel refuses to change the mode of a file in /proc
+    // The kernel refuses to change the mode of a file in /proc. Where it does not, there is
+    // nothing to test with: QEMU's user-mode emulation (as used by `cross`) serves its own
+    // ordinary file in place of /proc/self/stat.
     let unchangeable = std::fs::File::open("/proc/self/stat").unwrap();
+    let permissions = unchangeable.metadata().unwrap().permissions();
+    if unchangeable.set_permissions(permissions).is_ok() {
+        return;
+    }
+
     assert!(!db.adopt_metadata(&unchangeable));
 }
 
