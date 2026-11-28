@@ -2,7 +2,8 @@
 #
 # Interoperability tests between gdbm-native and the GNU GDBM C library:
 # non-ASCII key hashing, free space management (alternating C/Rust churn of
-# one file, checked with gdbm_avail_verify) and file locking.
+# one file, checked with gdbm_avail_verify), numsync conversion and file
+# locking.
 #
 # Usage: tests/interop/run.sh
 #
@@ -78,6 +79,20 @@ for first in Rust C; do
 		check "$bn churns ($round)" ok "$(run "$b" churn churn.db open $((round * 10 + 2)) 20)"
 		check "$an churns ($round)" ok "$(run "$a" churn churn.db open $((round * 10 + 3)) 20)"
 	done
+done
+
+echo "== numsync conversion with free space on the avail stack"
+# Churn ends on a remove-heavy phase, leaving blocks on the avail stack. C GDBM sizes those
+# by the current header, so after conversion they must all have the new size.
+for creator in Rust C; do
+	if [ $creator = Rust ]; then a="$R" to=standard back=numsync; else a="$C" to=numsync back=standard; fi
+	rm -f conv.db
+	check "$creator creates and churns" ok "$(run "$a" churn conv.db new 5 30)"
+	check "Rust converts to $to" ok "$(run "$R" convert conv.db $to)"
+	check "C churns $to" ok "$(run "$C" churn conv.db open 6 20)"
+	check "Rust converts back to $back" ok "$(run "$R" convert conv.db $back)"
+	check "C churns $back" ok "$(run "$C" churn conv.db open 7 21)"
+	check "Rust churns $back" ok "$(run "$R" churn conv.db open 8 20)"
 done
 
 echo "== dumps"

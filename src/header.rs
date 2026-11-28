@@ -125,9 +125,15 @@ impl Header {
         )?;
 
         // The top block of the avail stack, if any, must lie within allocated space after the
-        // header block; Gdbm::read_stack_block() checks each block as it is read.
+        // header block; Gdbm::read_stack_block() checks each block as it is read. Its size
+        // depends on the table size it records, so allow for the smaller.
         let stack_offset = header.avail.next_block;
-        let stack_size = AvailBlock::stack_block_size(layout, avail_sz);
+        let stack_size = header
+            .avail_capacities()
+            .map(|table_sz| AvailBlock::stack_block_size(layout, table_sz))
+            .into_iter()
+            .min()
+            .unwrap();
         if stack_offset != 0
             && (stack_offset < u64::from(header.block_sz)
                 || stack_offset
@@ -219,6 +225,12 @@ impl Header {
         }
 
         Ok(())
+    }
+
+    // The sizes the header avail table can have: without and with a numsync header. Blocks on
+    // the avail stack record the one in effect when they were pushed.
+    pub fn avail_capacities(&self) -> [u32; 2] {
+        [false, true].map(|numsync| avail_capacity(self.layout, numsync, self.block_sz))
     }
 
     // file offset of the avail table within the header

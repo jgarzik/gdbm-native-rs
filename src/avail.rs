@@ -93,20 +93,10 @@ impl AvailBlock {
         }
     }
 
-    // Read the block at `block_offset`, which can hold at most `capacity` elements.
-    pub fn from_reader(
-        layout: Format,
-        block_offset: u64,
-        capacity: u32,
-        reader: &mut impl Read,
-    ) -> Result<Self> {
-        let sz = read32(layout.endian, reader)?;
-        Self::from_reader_sized(layout, sz, block_offset, capacity, reader)
-    }
-
-    // from_reader() for a block whose size field has already been read. The element count is
-    // checked against the block's capacity before reading any elements (BadAvailCount), so a
-    // corrupt count cannot drive reading far beyond the block.
+    // Read the rest of the block at `block_offset`, whose size field `sz` has already been
+    // read and which can hold at most `capacity` elements. The element count is checked against
+    // the block's capacity before reading any elements (BadAvailCount), so a corrupt count
+    // cannot drive reading far beyond the block.
     pub fn from_reader_sized(
         layout: Format,
         sz: u32,

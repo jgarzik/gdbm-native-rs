@@ -120,7 +120,7 @@ use import::{ASCIIImportIterator, BinaryImportIterator};
 pub use magic::Magic;
 pub use options::{BlockSize, OpenOptions};
 pub use ser::{Endian, Layout};
-use ser::{Format, Offset};
+use ser::{Format, Offset, read32};
 use std::fs::File;
 
 /// Our claimed GDBM lib version compatibility. Appears in dump files.
@@ -1377,30 +1377,51 @@ impl Gdbm {
     }
 
     // Read and validate the avail stack block at `offset`, returning it and its size in bytes.
+    //
+    // A block's size derives from the size of the header avail table when it was pushed, which
+    // the block records (C push_avail_block: `temp->size = dbf->avail->size`) and which differs
+    // from the current table size if the database has since been converted to or from numsync.
+    // C GDBM sizes blocks by the current table size, so misreads those; see set_numsync().
+    //
     // The block must lie wholly within allocated space after the header block: C GDBM checks
     // neither, but the block's own extent is freed when it is popped, so a misplaced block would
     // put the header (or space beyond the database) on the free list.
     fn read_stack_block(&self, offset: u64) -> Result<(AvailBlock, u32)> {
         let header = &self.header;
         let layout = header.layout;
-        let size = AvailBlock::stack_block_size(layout, header.avail.sz);
+        let in_bounds = |size: u32| {
+            offset >= u64::from(header.block_sz)
+                && offset
+                    .checked_add(u64::from(size))
+                    .is_some_and(|end| end <= header.next_block)
+        };
+        let bad_block = |size: u32| Error::BadAvailBlock {
+            offset,
+            size,
+            next_block: header.next_block,
+        };
 
-        if offset < u64::from(header.block_sz)
-            || offset
-                .checked_add(u64::from(size))
-                .is_none_or(|end| end > header.next_block)
-        {
-            return Err(Error::BadAvailBlock {
+        // the block's fixed fields, which hold the table size, must be in bounds to be read
+        let fixed = AvailBlock::sizeof(layout, 0);
+        if !in_bounds(fixed) {
+            return Err(bad_block(fixed));
+        }
+        let mut f = &self.f;
+        f.seek(SeekFrom::Start(offset))?;
+        let table_sz = read32(layout.endian, &mut f)?;
+        if !header.avail_capacities().contains(&table_sz) {
+            return Err(Error::BadAvailBlockTable {
                 offset,
-                size,
-                next_block: header.next_block,
+                elems: table_sz,
             });
         }
 
-        let mut f = &self.f;
-        f.seek(SeekFrom::Start(offset))?;
-        let capacity = AvailBlock::stack_block_capacity(layout, header.avail.sz);
-        let block = AvailBlock::from_reader(layout, offset, capacity, &mut f)?;
+        let size = AvailBlock::stack_block_size(layout, table_sz);
+        if !in_bounds(size) {
+            return Err(bad_block(size));
+        }
+        let capacity = AvailBlock::stack_block_capacity(layout, table_sz);
+        let block = AvailBlock::from_reader_sized(layout, table_sz, offset, capacity, &mut f)?;
         block.validate(
             offset,
             capacity,
@@ -1939,16 +1960,49 @@ impl Gdbm {
             return Ok(());
         }
 
+        // The header avail table changes size, and with it the size of avail stack blocks.
+        // C GDBM (pop_avail_block) sizes every block by the current table size and its
+        // gdbm_convert leaves existing blocks alone, so it misreads them afterwards. Empty the
+        // stack first and free its contents again below, rebuilding it at the new size.
+        let stacked = self.drain_avail_stack()?;
+
         self.rw().state = WriteState::Inconsistent;
 
         self.header
             .convert_numsync(numsync)
             .into_iter()
+            .chain(stacked)
             .try_for_each(|(offset, length)| self.free_record(offset, length))?;
 
         self.rw().state = WriteState::Dirty;
 
         Ok(())
+    }
+
+    // Empty the avail stack, returning the free extents its blocks listed and the extents of
+    // the blocks themselves. Nothing is changed if a block cannot be read.
+    fn drain_avail_stack(&mut self) -> Result<Vec<(u64, u32)>> {
+        let mut extents = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut next = self.header.avail.next_block;
+        while next != 0 {
+            if !seen.insert(next) {
+                return Err(Error::Corrupt {
+                    description: format!("avail stack loops at {next}"),
+                });
+            }
+            let (block, size) = self.read_stack_block(next)?;
+            extents.extend(block.elems.iter().map(|elem| (elem.addr, elem.sz)));
+            extents.push((next, size));
+            next = block.next_block;
+        }
+
+        if self.header.avail.next_block != 0 {
+            self.header.avail.next_block = 0;
+            self.header.dirty = true;
+        }
+
+        Ok(extents)
     }
 
     /// Compact the database.

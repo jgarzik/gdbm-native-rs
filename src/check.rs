@@ -188,6 +188,159 @@ fn set_numsync_on_fresh_open() {
     assert_eq!(db.get::<_, String>("k").unwrap().as_deref(), Some("v"));
 }
 
+// A 512-byte-block database churned until its avail stack is in use.
+fn create_with_avail_stack(
+    path: &std::path::Path,
+    numsync: bool,
+    rng: &mut Lcg,
+    model: &mut HashMap<String, Vec<u8>>,
+) -> Gdbm {
+    let mut db = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .numsync(numsync)
+        .block_size(crate::BlockSize::Exactly(512))
+        .open(path)
+        .unwrap();
+    for phase in 0..40 {
+        churn(&mut db, rng, model, 500, [10, 80][phase % 2]);
+        if phase % 2 == 1 && db.header.avail.next_block != 0 {
+            return db;
+        }
+    }
+    panic!("avail stack never used");
+}
+
+// Insert small new records until done(): they use up the header avail table's free space,
+// which pops the avail stack. (Larger records leave the small extents there unused and extend
+// the file instead, so never pop.)
+fn pop_with_small_inserts(
+    db: &mut Gdbm,
+    model: &mut HashMap<String, Vec<u8>>,
+    done: impl Fn(&Gdbm) -> bool,
+) {
+    for n in 0..50_000 {
+        if done(db) {
+            break;
+        }
+        let (key, v) = (format!("new {n}"), value(n, 1 + n % 24));
+        db.insert(&key, &v).unwrap();
+        model.insert(key, v);
+        if n % 2000 == 0 {
+            db.check_space().unwrap();
+        }
+    }
+    db.check_space().unwrap();
+}
+
+// the header avail table size recorded in each block of the avail stack
+fn stack_table_sizes(db: &Gdbm) -> Vec<u32> {
+    let mut sizes = vec![];
+    let mut next = db.header.avail.next_block;
+    while next != 0 {
+        let (block, _) = db.read_stack_block(next).unwrap();
+        sizes.push(block.sz);
+        next = block.next_block;
+    }
+    sizes
+}
+
+// Bug: set_numsync() changes the size of the header avail table, and with it the size of blocks
+// pushed onto the avail stack, but blocks already on the stack were then sized (when verified
+// and when popped) by the new table size: 16 bytes of a neighbouring extent were freed along
+// with each, or 16 bytes of each were leaked. The stack is rebuilt at the new size, which is
+// also what C GDBM (which sizes blocks by the current table size) needs to pop it.
+#[test]
+fn set_numsync_with_avail_stack() {
+    for numsync in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let mut rng = Lcg(3);
+        let mut model = HashMap::new();
+        let mut db = create_with_avail_stack(&path, numsync, &mut rng, &mut model);
+        let old_table_size = db.header.avail.sz;
+        assert!(
+            stack_table_sizes(&db)
+                .iter()
+                .all(|&sz| sz == old_table_size)
+        );
+
+        db.set_numsync(!numsync).unwrap();
+        assert_ne!(db.header.avail.sz, old_table_size);
+        db.check_space().unwrap();
+        assert_contents(&mut db, &model);
+        let sizes = stack_table_sizes(&db);
+        assert!(
+            sizes.iter().all(|&sz| sz == db.header.avail.sz),
+            "numsync {numsync}: stack blocks of table sizes {sizes:?}"
+        );
+
+        // pop the rebuilt stack, grow another and convert back
+        pop_with_small_inserts(&mut db, &mut model, |db| db.header.avail.next_block == 0);
+        assert_eq!(db.header.avail.next_block, 0, "numsync {numsync}");
+        for _ in 0..20 {
+            if db.header.avail.next_block != 0 {
+                break;
+            }
+            churn(&mut db, &mut rng, &mut model, 500, 80);
+            churn(&mut db, &mut rng, &mut model, 500, 10);
+            churn(&mut db, &mut rng, &mut model, 500, 80);
+        }
+        assert_ne!(db.header.avail.next_block, 0, "numsync {numsync}");
+        db.set_numsync(numsync).unwrap();
+        assert!(
+            stack_table_sizes(&db)
+                .iter()
+                .all(|&sz| sz == old_table_size)
+        );
+        db.check_space().unwrap();
+        churn(&mut db, &mut rng, &mut model, 3000, 5);
+        assert_contents(&mut db, &model);
+
+        drop(db);
+        let mut db = OpenOptions::new().write(true).open(&path).unwrap();
+        db.check_space().unwrap();
+        assert_contents(&mut db, &model);
+    }
+}
+
+// C GDBM's gdbm_convert() leaves the avail stack alone, so a database it converted has stack
+// blocks of the old size under a header of the new one. Each block records the table size it
+// was pushed under; it must be sized by that, not by the current table size.
+#[test]
+fn pop_avail_stack_of_c_converted_database() {
+    for numsync in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let mut rng = Lcg(4);
+        let mut model = HashMap::new();
+        let mut db = create_with_avail_stack(&path, numsync, &mut rng, &mut model);
+        let old_table_size = db.header.avail.sz;
+
+        // convert as C does: only the header table's overflow is freed
+        for (offset, length) in db.header.convert_numsync(!numsync) {
+            db.free_record(offset, length).unwrap();
+        }
+        db.rw().state = crate::WriteState::Dirty;
+        let old_blocks = |db: &Gdbm| {
+            stack_table_sizes(db)
+                .iter()
+                .filter(|&&sz| sz == old_table_size)
+                .count()
+        };
+        let before = old_blocks(&db);
+        assert_ne!(before, 0);
+
+        db.check_space().unwrap();
+
+        pop_with_small_inserts(&mut db, &mut model, |db| old_blocks(db) == 0);
+        assert_eq!(old_blocks(&db), 0, "numsync {numsync}: of {before}");
+        db.check_space().unwrap();
+        churn(&mut db, &mut rng, &mut model, 2000, 30);
+        assert_contents(&mut db, &model);
+    }
+}
+
 // avail.db.le64 was written by C GDBM and has a deep avail stack. Popping C-written stack
 // blocks must free exactly the space C allocated for them.
 #[test]

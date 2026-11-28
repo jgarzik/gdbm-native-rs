@@ -3,7 +3,8 @@
 //
 // See tests/interop/run.sh. The C side is tests/interop/cgdbm.c; both implement the same
 // commands. Set GDBM_CHAR_SIGN=unsigned to match a C GDBM built with unsigned char.
-// Rust-only command: fill DB N [empty] (N records, numsync format, one value empty if asked).
+// Rust-only commands: fill DB N [empty] (N records, numsync format, one value empty if asked);
+// convert DB numsync|standard.
 //
 // SPDX-License-Identifier: MIT
 
@@ -164,6 +165,18 @@ fn main() {
             seed.parse().unwrap(),
             phases.parse().unwrap(),
         ),
+        ["convert", path, format] => {
+            let mut db = OpenOptions::new()
+                .char_sign(char_sign())
+                .write(true)
+                .open(path)
+                .unwrap_or_else(|e| fail("open", e));
+            db.set_numsync(format == "numsync")
+                .unwrap_or_else(|e| fail("convert", e));
+            db.verify().unwrap_or_else(|e| fail("verify", e));
+            verify(&mut db);
+            db.close().unwrap_or_else(|e| fail("close", e));
+        }
         ["hold", path, mode, secs] => hold(path, mode == "w", secs.parse().unwrap()),
         ["fill", path, n] | ["fill", path, n, "empty"] => {
             let empty = args.len() == 4;

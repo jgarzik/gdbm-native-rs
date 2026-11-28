@@ -200,6 +200,14 @@ pub enum Error {
         /// End of allocated file space (`next_block` from the header).
         next_block: u64,
     },
+    /// A block of the free space (avail) stack records a header free space table size that a
+    /// database of this block size cannot have.
+    BadAvailBlockTable {
+        /// Start of the avail block in the file.
+        offset: u64,
+        /// Table size (in elements) recorded in the block.
+        elems: u32,
+    },
     /// Too many items in an avail block.
     BadAvailCount {
         /// Start of the avail block in the file.
@@ -372,6 +380,11 @@ impl Display for Error {
                 f,
                 "corrupt database: free space table at {offset} ({size} bytes) is outside the \
                  database ({next_block})"
+            ),
+            Error::BadAvailBlockTable { offset, elems } => write!(
+                f,
+                "corrupt database: free space table at {offset} records an impossible header \
+                 table size ({elems} entries)"
             ),
             Error::BadAvailCount {
                 block_offset,
