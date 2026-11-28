@@ -13,6 +13,9 @@ use std::io::{self, Read, Write};
 use crate::ser::{Alignment, Format, Offset, read32, read64, write32, write64};
 use crate::{Error, Result};
 
+// C GDBM holds the size of a free extent in an int.
+const MAX_ELEM_SIZE: u32 = i32::MAX as u32;
+
 #[derive(Default, Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq)]
 pub struct AvailElem {
     pub sz: u32,
@@ -192,19 +195,26 @@ impl AvailBlock {
         self.elems.len() >= self.sz as usize
     }
 
-    // Insert, first coalescing with any adjacent free extents.
+    // Insert, first coalescing with any adjacent free extents. An extent's size is a C int, so
+    // extents whose combined size would not fit one are left separate (C GDBM's
+    // _gdbm_put_av_elem adds the sizes unchecked).
     pub fn insert_elem_coalesce(&mut self, offset: u64, length: u32) {
         let (mut offset, mut length) = (offset, length);
         self.elems.retain(|elem| {
-            if elem.addr + u64::from(elem.sz) == offset {
-                offset = elem.addr;
-                length += elem.sz;
-                false
-            } else if offset + u64::from(length) == elem.addr {
-                length += elem.sz;
-                false
-            } else {
-                true
+            let before = elem.addr.checked_add(u64::from(elem.sz)) == Some(offset);
+            let after = offset.checked_add(u64::from(length)) == Some(elem.addr);
+            let combined = length
+                .checked_add(elem.sz)
+                .filter(|&combined| combined <= MAX_ELEM_SIZE);
+            match combined {
+                Some(combined) if before || after => {
+                    if before {
+                        offset = elem.addr;
+                    }
+                    length = combined;
+                    false
+                }
+                _ => true,
             }
         });
         self.insert_elem(offset, length);
@@ -232,7 +242,8 @@ impl AvailBlock {
 }
 
 // Validate avail elements of a block (or bucket) at `block_offset`: each must lie within
-// [min_addr, next_block).
+// [min_addr, next_block) and have a size that fits a C int (C GDBM's gdbm_avail_table_valid_p
+// rejects negative sizes).
 pub fn validate_elems(
     elems: &[AvailElem],
     block_offset: u64,
@@ -243,7 +254,8 @@ pub fn validate_elems(
         .iter()
         .enumerate()
         .try_for_each(|(elem, AvailElem { sz, addr })| {
-            (*addr >= min_addr
+            (*sz <= MAX_ELEM_SIZE
+                && *addr >= min_addr
                 && addr
                     .checked_add(u64::from(*sz))
                     .is_some_and(|end| end <= next_block))
@@ -284,7 +296,124 @@ pub fn partition_elems(elems: &[AvailElem]) -> (Vec<AvailElem>, Vec<AvailElem>) 
 
 #[cfg(test)]
 mod tests {
-    use super::{AvailElem, remove_elem};
+    use super::{AvailBlock, AvailElem, remove_elem, validate_elems};
+
+    #[test]
+    fn coalesce_adjacent() {
+        let mut block = AvailBlock::new(
+            8,
+            0,
+            vec![
+                AvailElem {
+                    addr: 1000,
+                    sz: 100,
+                },
+                AvailElem { addr: 5000, sz: 10 },
+                AvailElem { addr: 1300, sz: 50 },
+            ],
+        );
+
+        // joins the extents on both sides, leaving the unrelated one
+        block.insert_elem_coalesce(1100, 200);
+        assert_eq!(
+            block.elems,
+            vec![
+                AvailElem { addr: 5000, sz: 10 },
+                AvailElem {
+                    addr: 1000,
+                    sz: 350
+                },
+            ]
+        );
+    }
+
+    // Extent sizes are C ints: coalescing must neither overflow nor exceed i32::MAX, leaving the
+    // extents separate instead.
+    #[test]
+    fn coalesce_does_not_overflow() {
+        const MAX: u32 = i32::MAX as u32;
+
+        // sum overflows u32
+        let mut block = AvailBlock::new(
+            8,
+            0,
+            vec![AvailElem {
+                addr: 4096,
+                sz: MAX,
+            }],
+        );
+        block.insert_elem_coalesce(4096 + u64::from(MAX), MAX);
+        block.insert_elem_coalesce(4096 + 2 * u64::from(MAX), MAX);
+        assert_eq!(
+            block.elems,
+            vec![
+                AvailElem {
+                    addr: 4096,
+                    sz: MAX
+                },
+                AvailElem {
+                    addr: 4096 + u64::from(MAX),
+                    sz: MAX
+                },
+                AvailElem {
+                    addr: 4096 + 2 * u64::from(MAX),
+                    sz: MAX
+                },
+            ]
+        );
+
+        // sum fits u32 but not a C int, in either direction
+        let half = 0x4000_0000;
+        let mut block = AvailBlock::new(
+            8,
+            0,
+            vec![AvailElem {
+                addr: 4096,
+                sz: half,
+            }],
+        );
+        block.insert_elem_coalesce(4096 + u64::from(half), half);
+        assert_eq!(block.elems.len(), 2);
+        let mut block = AvailBlock::new(
+            8,
+            0,
+            vec![AvailElem {
+                addr: 4096 + u64::from(half),
+                sz: half,
+            }],
+        );
+        block.insert_elem_coalesce(4096, half);
+        assert_eq!(block.elems.len(), 2);
+
+        // the largest extent that does fit
+        let mut block = AvailBlock::new(
+            8,
+            0,
+            vec![AvailElem {
+                addr: 4096,
+                sz: half,
+            }],
+        );
+        block.insert_elem_coalesce(4096 + u64::from(half), half - 1);
+        assert_eq!(
+            block.elems,
+            vec![AvailElem {
+                addr: 4096,
+                sz: MAX
+            }]
+        );
+    }
+
+    // C GDBM rejects negative (int) extent sizes.
+    #[test]
+    fn validate_rejects_c_negative_size() {
+        let elem = |sz| [AvailElem { addr: 4096, sz }];
+        assert!(validate_elems(&elem(i32::MAX as u32), 0, 512, u64::MAX).is_ok());
+        assert!(matches!(
+            validate_elems(&elem(i32::MAX as u32 + 1), 0, 512, u64::MAX),
+            Err(crate::Error::BadAvailElem { .. })
+        ));
+    }
 
     #[test]
     fn remove_elem_found() {
