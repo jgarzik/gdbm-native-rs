@@ -2018,8 +2018,9 @@ impl Gdbm {
     /// over it, so that a crash leaves either the old or the new database. Note that this
     /// replaces a symbolic link at the database's path with the file, and leaves other hard
     /// links referring to the old contents. Where that is not possible (a temporary database,
-    /// a directory that cannot be written, an owner that cannot be kept), the new database is
-    /// instead copied over the original in place and flushed, which a crash can interrupt.
+    /// a directory that cannot be written, an owner that cannot be kept, a locked database on
+    /// a platform other than Unix), the new database is instead copied over the original in
+    /// place and flushed, which a crash can interrupt.
     ///
     /// # Examples
     /// ```
@@ -2099,8 +2100,12 @@ impl Gdbm {
         tmpdb.sync()?;
         tmpdb.f.sync_all()?;
 
+        // Renaming relies on open() noticing that the file it locked has been replaced, which
+        // it can only do on Unix: elsewhere a locked database is overwritten in place.
+        let can_rename = cfg!(unix) || !self.locked;
+
         match (temp_path, self.path.clone()) {
-            (Some(temp_path), Some(path)) if self.adopt_metadata(&tmpdb.f)? => {
+            (Some(temp_path), Some(path)) if can_rename && self.adopt_metadata(&tmpdb.f)? => {
                 match temp_path.persist(&path) {
                     Ok(()) => self.become_renamed(tmpdb, &path),
                     // could not rename (the temporary file is removed when the error is dropped)

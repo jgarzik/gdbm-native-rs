@@ -70,6 +70,25 @@ pub struct OpenOptions {
     pub(crate) endian: Endian,
 }
 
+// Whether path still names the open file f, where the platform can tell.
+fn is_file_at(f: &std::fs::File, path: &std::path::Path) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = f.metadata()?;
+        match std::fs::metadata(path) {
+            Ok(named) => Ok((named.dev(), named.ino()) == (opened.dev(), opened.ino())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(Error::Io(e)),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (f, path);
+        Ok(true)
+    }
+}
+
 impl Default for OpenOptions {
     fn default() -> Self {
         Self {
@@ -226,8 +245,17 @@ impl OpenOptions {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(mode);
         }
-        let f = options.open(&path)?;
-        self.lock_file(&f, writable)?;
+        // compact() and recover() replace the database file by renaming a new one over it, so
+        // the file opened here may no longer be the database by the time its lock is granted
+        // (the lock is released when the replaced file is closed). Open the path again until
+        // the locked file is the one the path names.
+        let f = loop {
+            let f = options.open(&path)?;
+            self.lock_file(&f, writable)?;
+            if !self.lock || is_file_at(&f, path.as_ref())? {
+                break f;
+            }
+        };
 
         let mut db = if self.create && f.metadata()?.len() == 0 {
             Gdbm::create(f, self)
