@@ -2129,6 +2129,9 @@ impl Gdbm {
     /// over it, so that a crash leaves either the old or the new database. The file replaced is
     /// the one the database was opened from, wherever the current directory is now and with
     /// symbolic links followed; other hard links to it are left referring to the old contents.
+    /// Only the owner and permission bits are carried over to the new file: as with C GDBM,
+    /// access control lists, extended attributes and security labels (such as SELinux contexts)
+    /// set on the original are not, and the new file gets the defaults for its directory.
     /// Where that is not possible (a temporary database, a database file that has been moved or
     /// replaced since it was opened, a directory that cannot be written, an owner or
     /// permissions that cannot be kept, a locked database on a platform other than Unix), the
