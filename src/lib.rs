@@ -1103,12 +1103,10 @@ impl Gdbm {
     /// # Errors
     /// Fails if `w` cannot be written.
     pub fn show_header(&self, w: &mut impl Write) -> io::Result<()> {
-        let (dir_sz, dir_bits) = build_dir_size(self.header.layout.offset, self.header.block_sz);
-
         writeln!(w, "magic {}", self.header.magic)?;
         writeln!(w, "dir-offset {}", self.header.dir_ofs)?;
-        writeln!(w, "dir-size {dir_sz}")?;
-        writeln!(w, "dir-bits {dir_bits}")?;
+        writeln!(w, "dir-size {}", self.header.dir_sz)?;
+        writeln!(w, "dir-bits {}", self.header.dir_bits)?;
         writeln!(w, "block-size {}", self.header.block_sz)?;
         writeln!(w, "bucket-elems {}", self.header.bucket_elems)?;
         writeln!(w, "bucket-size {}", self.header.bucket_sz)?;

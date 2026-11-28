@@ -151,3 +151,27 @@ fn recover_backup_permissions() {
     let mode = std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 }
+
+#[test]
+#[cfg(feature = "diagnostic")]
+// Bug: show_header() printed the directory size and bits of a new database of this block size,
+// not those of the header, so was wrong once the directory had grown.
+fn show_header_reports_grown_directory() {
+    let dir = tempdir().unwrap();
+    let db = fill(&dir.path().join("db"), 5000);
+    assert!(db.dir_depth() > 6, "directory did not grow");
+
+    let mut header = Vec::new();
+    db.show_header(&mut header).unwrap();
+    let header = String::from_utf8(header).unwrap();
+    let mut directory = Vec::new();
+    db.show_directory(&mut directory).unwrap();
+    let directory = String::from_utf8(directory).unwrap();
+
+    let bits = db.dir_depth();
+    // 8-byte directory entries
+    let size = 8 << bits;
+    assert!(header.contains(&format!("dir-size {size}\n")), "{header}");
+    assert!(header.contains(&format!("dir-bits {bits}\n")), "{header}");
+    assert!(directory.starts_with(&format!("size {size}\nbits {bits}\n")));
+}
