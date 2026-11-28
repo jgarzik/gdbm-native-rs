@@ -1725,9 +1725,18 @@ impl Gdbm {
     ) -> Result<Option<Vec<u8>>> {
         self.check_writable()?;
         let key = key.to_bytes_ref();
+        let value = value.to_bytes_ref();
+
+        // Reject what int_insert() would before removing the existing value, which a failed
+        // insert must leave in place.
+        if self.rw().state == WriteState::Inconsistent {
+            return Err(Error::Inconsistent);
+        }
+        record_size(key.as_ref().len(), value.as_ref().len())?;
+
         self.int_remove(key.as_ref())
             .and_then(|oldvalue| {
-                self.int_insert(key.as_ref(), value.to_bytes_ref().as_ref())
+                self.int_insert(key.as_ref(), value.as_ref())
                     .map(|()| oldvalue)
             })
             .and_then(|oldvalue| {

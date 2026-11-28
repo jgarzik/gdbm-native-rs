@@ -268,3 +268,35 @@ fn fuzz_crash_inputs() {
         insert_some(&path);
     }
 }
+
+#[test]
+// Bug: insert() removed the existing value before finding the replacement too large, so a
+// failed insert lost the stored value. (64-bit only: the value is 2 GiB of untouched memory.)
+#[cfg(target_pointer_width = "64")]
+fn failed_oversize_replace_keeps_old_value() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut db = create(&path, true);
+    db.insert("k", "old value").unwrap();
+    db.insert("other", "v").unwrap();
+
+    let huge = vec![0u8; i32::MAX as usize];
+    assert!(matches!(
+        db.insert("k", &huge),
+        Err(Error::RecordTooLarge { .. })
+    ));
+    drop(huge);
+
+    assert_eq!(
+        db.get::<_, String>("k").unwrap().as_deref(),
+        Some("old value")
+    );
+    assert_eq!(db.len().unwrap(), 2);
+    db.close().unwrap();
+
+    let db = OpenOptions::new().open(&path).unwrap();
+    assert_eq!(
+        db.get::<_, String>("k").unwrap().as_deref(),
+        Some("old value")
+    );
+}
