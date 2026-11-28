@@ -57,7 +57,9 @@ impl Header {
             dir_ofs: u64::from(block_size),
             dir_sz: block_size,
             dir_bits,
-            bucket_sz: Bucket::sizeof(layout) + bucket_elems * BucketElement::sizeof(layout),
+            // As C GDBM (gdbmopen.c: bucket_size = block_size), although the bucket's header
+            // and elements may not fill it.
+            bucket_sz: block_size,
             bucket_elems,
             next_block: u64::from(block_size) * 3,
             avail: AvailBlock::new(avail_elems, 0, vec![]),

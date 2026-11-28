@@ -60,8 +60,9 @@ fn getters() {
     let mut db = fill(&path, 500);
     db.sync().unwrap();
     assert_eq!(db.block_size(), 512);
-    // bucket header (112 bytes) plus 16 elements of 24 bytes
-    assert_eq!(db.bucket_size(), 496);
+    // as C GDBM: the block size, though the bucket header (112 bytes) plus 16 elements of 24
+    // bytes use only 496 of it
+    assert_eq!(db.bucket_size(), 512);
     assert!(db.dir_depth() >= 1);
     assert!(db.bucket_count() > 1);
     assert!(db.is_numsync());
@@ -174,4 +175,48 @@ fn show_header_reports_grown_directory() {
     assert!(header.contains(&format!("dir-size {size}\n")), "{header}");
     assert!(header.contains(&format!("dir-bits {bits}\n")), "{header}");
     assert!(directory.starts_with(&format!("size {size}\nbits {bits}\n")));
+}
+
+#[test]
+// Bug: new databases recorded a bucket size of exactly the bucket header plus its elements,
+// where C GDBM records the block size (gdbmopen.c: bucket_size = block_size).
+fn new_database_bucket_size_is_block_size() {
+    // what C GDBM writes
+    for fixture in ["basic.db.le64", "basic.db.le32.numsync", "basic.db.be64"] {
+        let path: std::path::PathBuf = [env!("CARGO_MANIFEST_DIR"), "tests/data", fixture]
+            .iter()
+            .collect();
+        let db = OpenOptions::new().open(&path).unwrap();
+        assert_eq!(db.bucket_size(), db.block_size(), "{fixture}");
+    }
+
+    let dir = tempdir().unwrap();
+    for layout in [Layout::Off32, Layout::Off64Align4, Layout::Off64Align8] {
+        for numsync in [false, true] {
+            for block_size in [512, 1024, 2048, 4096, 8192] {
+                let path = dir.path().join("db");
+                let _ = std::fs::remove_file(&path);
+                let mut db = OpenOptions::new()
+                    .create(true)
+                    .layout(layout)
+                    .numsync(numsync)
+                    .block_size(gdbm_native::BlockSize::Exactly(block_size))
+                    .open(&path)
+                    .unwrap();
+                assert_eq!(db.bucket_size(), block_size, "{layout:?} {block_size}");
+
+                // enough records to split buckets
+                for i in 0..300 {
+                    db.insert(format!("key {i}").as_str(), "value").unwrap();
+                }
+                db.verify().unwrap();
+                db.close().unwrap();
+
+                let db = OpenOptions::new().open(&path).unwrap();
+                assert_eq!(db.bucket_size(), block_size, "{layout:?} {block_size}");
+                assert_eq!(db.layout(), layout);
+                assert_eq!(db.len().unwrap(), 300);
+            }
+        }
+    }
 }
