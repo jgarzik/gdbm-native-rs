@@ -25,8 +25,10 @@ if [ -n "${GDBM_PREFIX:-}" ]; then
 fi
 
 C="$work/cgdbm"
-if ! "${CC:-cc}" "${cflags[@]}" -O1 -Wall -o "$C" "$root/tests/interop/cgdbm.c" \
-	"${ldflags[@]}" -lgdbm; then
+# ${a[@]+"${a[@]}"}: bash before 4.4 (macOS has 3.2) treats expanding an empty
+# array as an unset variable under set -u
+if ! "${CC:-cc}" ${cflags[@]+"${cflags[@]}"} -O1 -Wall -o "$C" "$root/tests/interop/cgdbm.c" \
+	${ldflags[@]+"${ldflags[@]}"} -lgdbm; then
 	if [ "${REQUIRE_GDBM:-0}" = 1 ]; then
 		echo "FAIL: cannot build against libgdbm"
 		exit 1
