@@ -425,3 +425,38 @@ fn bad_avail_stack_head_does_not_prevent_open() {
         db.close().unwrap();
     }
 }
+
+#[test]
+// Bug: after an update failed part way, recover() salvaged records from the handle's
+// half-updated in-memory state rather than from the file. Here replacing a value fails after
+// the old value has been removed in memory: the file still holds it, but recover() lost it.
+fn recover_after_failed_update_salvages_the_file() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut db = create(&path, false);
+    db.insert("key", "value").unwrap();
+    db.insert("other", "another value").unwrap();
+    db.close().unwrap();
+
+    // a bad avail stack block fails the allocation of space for a new value too large for the bucket's free space
+    patch(&path, AVAIL_NEXT_BLOCK, &8u64.to_le_bytes());
+    let mut db = OpenOptions::new().write(true).open(&path).unwrap();
+    let result = db.insert("key", &vec![b'x'; 2000]);
+    assert!(
+        matches!(result, Err(Error::BadAvailBlock { .. })),
+        "{result:?}"
+    );
+    assert!(db.needs_recovery());
+
+    let report = db.recover(false).unwrap();
+    assert_eq!(report.recovered_keys, 2);
+    assert!(!db.needs_recovery());
+    assert_eq!(
+        db.get::<_, String>("key").unwrap().as_deref(),
+        Some("value")
+    );
+    assert_eq!(db.len().unwrap(), 2);
+    db.insert("key", &vec![b'x'; 2000]).unwrap();
+    db.close().unwrap();
+    OpenOptions::new().open(&path).unwrap().verify().unwrap();
+}

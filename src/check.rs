@@ -711,3 +711,44 @@ fn open_stops_reopening_a_file_that_never_matches() {
         .unwrap();
     assert_eq!(opens.get(), 8);
 }
+
+// recover() after a failed update salvages the file (tests/regressions.rs), except when a
+// completed update could not be written: then memory is whole and the file is not, so
+// reloading the file would lose what was only partly written.
+#[test]
+fn recover_after_failed_write_salvages_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    {
+        let mut db = create(&path);
+        for i in 0..10 {
+            db.insert(format!("key {i}").as_str(), "value").unwrap();
+        }
+        db.sync().unwrap();
+    }
+
+    // a handle that believes it can write, on a file that was opened read-only
+    let f = std::fs::File::open(&path).unwrap();
+    let mut db = Gdbm::open(f, &OpenOptions::new(), true).unwrap();
+    assert!(matches!(db.remove("key 3"), Err(crate::Error::Io(_))));
+    let rw = *db.rw();
+    assert_eq!(rw.state, crate::WriteState::Inconsistent);
+    assert!(rw.unwritten);
+    assert!(db.needs_recovery());
+
+    // the file still holds the record; recover(), now able to write, does not bring it back
+    db.f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    assert_eq!(db.recover(false).unwrap().recovered_keys, 9);
+    assert!(!db.needs_recovery());
+    assert_eq!(db.get::<_, String>("key 3").unwrap(), None);
+    db.check_space().unwrap();
+    drop(db);
+
+    let db = OpenOptions::new().open(&path).unwrap();
+    assert_eq!(db.len().unwrap(), 9);
+    db.verify().unwrap();
+}

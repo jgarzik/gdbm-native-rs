@@ -162,6 +162,11 @@ struct WriteMode {
     // Leave changed metadata in memory until sync() rather than writing it after every update:
     // for temporary databases, which nothing can open after a crash.
     batch: bool,
+    // When Inconsistent: whether that is because a completed update could not be written to
+    // the file (write_dirty() failed), so that the header, directory and bucket cache in memory
+    // are whole and the file is not. Otherwise an update failed part way, and it is memory that
+    // cannot be trusted.
+    unwritten: bool,
 }
 
 // Write a bucket padded to the header's bucket size, which may exceed the serialized size of a
@@ -329,17 +334,12 @@ impl Gdbm {
                 .is_some_and(|rw| rw.state == WriteState::Inconsistent)
     }
 
-    fn open(mut f: File, open_options: &OpenOptions, writable: bool) -> Result<Gdbm> {
-        let metadata = f.metadata()?;
+    // Read and validate the header and directory of the database in f.
+    fn load(mut f: &File) -> Result<(Header, Directory)> {
+        let file_size = f.metadata()?.len();
 
         f.seek(SeekFrom::Start(0))?;
-        let header = Header::from_reader(metadata.len(), &mut f)?;
-
-        // A file larger than its header records was not closed properly: an update wrote
-        // record data at the end of the file, but not (all of) the buckets, directory and
-        // header that refer to it. As C GDBM (GDBM_NEED_RECOVERY) the database opens, but
-        // refuses writes until recovered. (Free space may lie past the end of a shorter file.)
-        let needs_recovery = header.next_block < metadata.len();
+        let header = Header::from_reader(file_size, &mut f)?;
 
         f.seek(SeekFrom::Start(header.dir_ofs))?;
         let dir = Directory::from_reader(header.layout, header.dir_sz, &mut f)?;
@@ -355,6 +355,18 @@ impl Gdbm {
                 length: header.dir_sz,
             });
         }
+
+        Ok((header, dir))
+    }
+
+    fn open(f: File, open_options: &OpenOptions, writable: bool) -> Result<Gdbm> {
+        let (header, dir) = Self::load(&f)?;
+
+        // A file larger than its header records was not closed properly: an update wrote
+        // record data at the end of the file, but not (all of) the buckets, directory and
+        // header that refer to it. As C GDBM (GDBM_NEED_RECOVERY) the database opens, but
+        // refuses writes until recovered. (Free space may lie past the end of a shorter file.)
+        let needs_recovery = header.next_block < f.metadata()?.len();
 
         let bucket_cache = {
             let cache_buckets = {
@@ -383,6 +395,7 @@ impl Gdbm {
                     WriteState::Clean
                 },
                 batch: false,
+                unwritten: false,
             }),
         })
     }
@@ -1232,6 +1245,7 @@ impl Gdbm {
                 sync: open_options.sync,
                 state: WriteState::Dirty,
                 batch,
+                unwritten: false,
             }),
         };
 
@@ -1589,13 +1603,16 @@ impl Gdbm {
     // Write the changed buckets, directory and header to the file, in the order of C GDBM's
     // _gdbm_end_update. They are not flushed to storage, so the state is Dirty afterwards.
     fn write_dirty(&mut self) -> io::Result<()> {
+        // if this fails, the file holds only part of what memory holds
         self.rw().state = WriteState::Inconsistent;
+        self.rw().unwritten = true;
 
         self.write_buckets()?;
         self.write_dir()?;
         self.write_header()?;
 
         self.rw().state = WriteState::Dirty;
+        self.rw().unwritten = false;
 
         Ok(())
     }
@@ -2241,6 +2258,7 @@ impl Gdbm {
         let cachesize = self.bucket_cache.get_mut().cachesize;
         self.bucket_cache = RefCell::new(BucketCache::new(cachesize, None));
         self.rw().state = WriteState::Clean;
+        self.rw().unwritten = false;
 
         // tmpdb now holds the old, unlinked file: close it (releasing its lock) without
         // writing anything to it
@@ -2260,6 +2278,17 @@ impl Gdbm {
         Ok(())
     }
 
+    // Forget the header, directory and buckets in memory and read them from the file again.
+    fn reload(&mut self) -> Result<()> {
+        (self.header, self.dir) = Self::load(&self.f)?;
+        self.bucket_cache = RefCell::new(BucketCache::new(
+            self.bucket_cache.get_mut().cachesize,
+            None,
+        ));
+
+        Ok(())
+    }
+
     // Copy tmpdb's file over the database file in place, for when it cannot be renamed over it.
     fn overwrite_with(&mut self, tmpdb: &mut Gdbm) -> Result<()> {
         tmpdb.f.seek(SeekFrom::Start(0))?;
@@ -2267,22 +2296,14 @@ impl Gdbm {
         // Until the new contents are copied and reloaded, the in-memory header, directory and
         // bucket cache do not match the file: refuse writes, and sync (or Drop) writing them.
         self.rw().state = WriteState::Inconsistent;
+        self.rw().unwritten = false;
 
         self.f.seek(SeekFrom::Start(0))?;
         std::io::copy(&mut tmpdb.f, &mut self.f)?;
         self.f.set_len(tmpdb.header.next_block)?;
         self.f.sync_all()?;
 
-        self.f.seek(SeekFrom::Start(0))?;
-        self.header = Header::from_reader(tmpdb.header.next_block, &mut self.f)?;
-
-        self.f.seek(SeekFrom::Start(self.header.dir_ofs))?;
-        self.dir = Directory::from_reader(self.header.layout, self.header.dir_sz, &mut self.f)?;
-
-        self.bucket_cache = RefCell::new(BucketCache::new(
-            self.bucket_cache.get_mut().cachesize,
-            None,
-        ));
+        self.reload()?;
         // the file now holds a consistent, synced database
         self.rw().state = WriteState::Clean;
 
@@ -2295,7 +2316,9 @@ impl Gdbm {
     /// rebuilt database replaces the original as described for [`compact`](Gdbm::compact).
     ///
     /// This also clears the [`Error::Inconsistent`] state left by a failed or interrupted write
-    /// (see [`needs_recovery`](Gdbm::needs_recovery)).
+    /// (see [`needs_recovery`](Gdbm::needs_recovery)). After an update through this handle
+    /// failed part way, the records are those in the file, which holds the database as of the
+    /// last completed update.
     ///
     /// # Errors
     /// Fails if the database is read-only, `backup` is requested for a temporary database, or
@@ -2306,6 +2329,15 @@ impl Gdbm {
 
         if backup {
             report.backup = Some(self.backup()?);
+        }
+
+        // An update that failed part way leaves the header, directory and cached buckets in
+        // memory half changed, while the file holds the database as of the last completed
+        // update: salvage the file. Not if a completed update could not be written, when it is
+        // memory that is whole; nor in batch mode, when the file is only written by sync().
+        let rw = *self.rw();
+        if rw.state == WriteState::Inconsistent && !rw.unwritten && !rw.batch {
+            self.reload()?;
         }
 
         let (mut tmpdb, rename) = self.new_like()?;
