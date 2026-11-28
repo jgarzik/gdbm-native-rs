@@ -2162,7 +2162,7 @@ impl Gdbm {
         let can_rename = cfg!(unix) || !self.locked;
 
         match (temp_path, self.path.clone()) {
-            (Some(temp_path), Some(path)) if can_rename && self.adopt_metadata(&tmpdb.f)? => {
+            (Some(temp_path), Some(path)) if can_rename && self.adopt_metadata(&tmpdb.f) => {
                 match temp_path.persist(&path) {
                     Ok(()) => self.become_renamed(tmpdb, &path),
                     // could not rename (the temporary file is removed when the error is dropped)
@@ -2179,34 +2179,36 @@ impl Gdbm {
     }
 
     // Give new_file, which is to be renamed over the database file, the database file's
-    // permissions, owner and lock (port of C GDBM's gdbm_copy_meta). Returns false if the owner
-    // cannot be kept, in which case the database must be overwritten in place instead.
-    fn adopt_metadata(&self, new_file: &File) -> Result<bool> {
-        let metadata = self.f.metadata()?;
+    // permissions, owner and lock (port of C GDBM's gdbm_copy_meta). Returns false if any of
+    // them cannot be kept, in which case the database must be overwritten in place instead.
+    fn adopt_metadata(&self, new_file: &File) -> bool {
+        let adopt = || -> io::Result<()> {
+            let metadata = self.f.metadata()?;
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let new_metadata = new_file.metadata()?;
-            if (new_metadata.uid(), new_metadata.gid()) != (metadata.uid(), metadata.gid())
-                && std::os::unix::fs::fchown(new_file, Some(metadata.uid()), Some(metadata.gid()))
-                    .is_err()
+            #[cfg(unix)]
             {
-                return Ok(false);
+                use std::os::unix::fs::MetadataExt;
+                let new_metadata = new_file.metadata()?;
+                if (new_metadata.uid(), new_metadata.gid()) != (metadata.uid(), metadata.gid()) {
+                    std::os::unix::fs::fchown(
+                        new_file,
+                        Some(metadata.uid()),
+                        Some(metadata.gid()),
+                    )?;
+                }
             }
-        }
-        new_file.set_permissions(metadata.permissions())?;
+            new_file.set_permissions(metadata.permissions())?;
 
-        // Lock the new file before it becomes visible under the database's name. Nobody else
-        // can hold a lock on a file this process just created under a unique name.
-        if self.locked {
-            new_file.try_lock().map_err(|e| match e {
-                std::fs::TryLockError::Error(e) => Error::Io(e),
-                std::fs::TryLockError::WouldBlock => Error::Locked,
-            })?;
-        }
+            // Lock the new file before it becomes visible under the database's name. Nobody
+            // else can hold a lock on a file this process just created under a unique name.
+            if self.locked {
+                new_file.try_lock()?;
+            }
 
-        Ok(true)
+            Ok(())
+        };
+
+        adopt().is_ok()
     }
 
     // tmpdb's file has been renamed over the database file at path: take over its file and

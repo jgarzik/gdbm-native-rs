@@ -671,3 +671,17 @@ fn read_ofs_does_not_trust_length() {
     assert!(crate::read_ofs(&f, 0, 1 << 40).is_err());
     assert_eq!(crate::read_ofs(&f, 6, 4).unwrap(), b"file");
 }
+
+// Bug: only a failure to keep the owner made compact()/recover() fall back to rewriting the
+// database in place; a failure to give the new file the database's permissions (or lock) was
+// returned as an error, though the fallback needs neither.
+#[test]
+#[cfg(target_os = "linux")]
+fn file_that_cannot_adopt_metadata_is_not_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create(&dir.path().join("test.db"));
+
+    // the kernel refuses to change the mode of a file in /proc
+    let unchangeable = std::fs::File::open("/proc/self/stat").unwrap();
+    assert!(!db.adopt_metadata(&unchangeable));
+}
