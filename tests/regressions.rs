@@ -20,6 +20,8 @@ const DIR_SZ: usize = 16;
 const BUCKET_SZ: usize = 24;
 const BUCKET_ELEMS_FIELD: usize = 28;
 const NEXT_BLOCK: usize = 32;
+// header avail table's next_block (avail stack head), without numsync
+const AVAIL_NEXT_BLOCK: usize = 48;
 const BUCKET_COUNT: usize = 108;
 const BUCKET_ELEMS: usize = 112;
 const ELEM_SIZE: usize = 24;
@@ -299,4 +301,42 @@ fn failed_oversize_replace_keeps_old_value() {
         db.get::<_, String>("k").unwrap().as_deref(),
         Some("old value")
     );
+}
+
+#[test]
+// Bug: the offset of the avail stack's top block (header avail next_block) was never checked,
+// so popping a "block" at offset 8 added the file header to the free list and a later insert
+// wrote record data over it.
+fn avail_stack_block_inside_header_is_rejected() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut db = create(&path, false);
+    db.insert("key", "value").unwrap();
+    db.close().unwrap();
+    let good = std::fs::read(&path).unwrap();
+    assert_eq!(u64_at(&good, AVAIL_NEXT_BLOCK), 0);
+
+    // inside the header, and beyond the end of the database
+    for offset in [8u64, 1 << 40] {
+        std::fs::write(&path, &good).unwrap();
+        patch(&path, AVAIL_NEXT_BLOCK, &offset.to_le_bytes());
+
+        let result = OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|mut db| {
+                for i in 0..100 {
+                    db.insert(format!("key {i}").as_str(), "some value")?;
+                }
+                db.close()
+            });
+        assert!(
+            matches!(result, Err(Error::BadAvailBlock { .. })),
+            "offset {offset}: {result:?}"
+        );
+        // nothing was written
+        let mut expected = good.clone();
+        expected[AVAIL_NEXT_BLOCK..AVAIL_NEXT_BLOCK + 8].copy_from_slice(&offset.to_le_bytes());
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+    }
 }

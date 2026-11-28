@@ -168,7 +168,8 @@ pub enum Error {
         /// Bucket elements expected from the bucket size.
         expected: u32,
     },
-    /// Free space lies outside the allocated area of the file.
+    /// Free space lies outside the allocated area of the file, or is too large for C GDBM's
+    /// `int`.
     BadAvailElem {
         /// Start of the avail block in the file.
         block_offset: u64,
@@ -189,6 +190,15 @@ pub enum Error {
         size: u32,
         /// Block size.
         block_size: u32,
+    },
+    /// A block of the free space (avail) stack lies outside the allocated area of the file.
+    BadAvailBlock {
+        /// Start of the avail block in the file.
+        offset: u64,
+        /// Size of the avail block.
+        size: u32,
+        /// End of allocated file space (`next_block` from the header).
+        next_block: u64,
     },
     /// Too many items in an avail block.
     BadAvailCount {
@@ -353,6 +363,15 @@ impl Display for Error {
                 f,
                 "corrupt database header: free space table of {elems} entries ({size} bytes) \
                  does not fit block size {block_size}"
+            ),
+            Error::BadAvailBlock {
+                offset,
+                size,
+                next_block,
+            } => write!(
+                f,
+                "corrupt database: free space table at {offset} ({size} bytes) is outside the \
+                 database ({next_block})"
             ),
             Error::BadAvailCount {
                 block_offset,

@@ -124,6 +124,23 @@ impl Header {
             header.next_block,
         )?;
 
+        // The top block of the avail stack, if any, must lie within allocated space after the
+        // header block; Gdbm::read_stack_block() checks each block as it is read.
+        let stack_offset = header.avail.next_block;
+        let stack_size = AvailBlock::stack_block_size(layout, avail_sz);
+        if stack_offset != 0
+            && (stack_offset < u64::from(header.block_sz)
+                || stack_offset
+                    .checked_add(u64::from(stack_size))
+                    .is_none_or(|end| end > header.next_block))
+        {
+            return Err(Error::BadAvailBlock {
+                offset: stack_offset,
+                size: stack_size,
+                next_block: header.next_block,
+            });
+        }
+
         Ok(header)
     }
 

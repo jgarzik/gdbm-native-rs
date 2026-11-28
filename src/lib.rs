@@ -698,28 +698,14 @@ impl Gdbm {
         }
         report.buckets = seen.len();
 
-        let stack_block_size = AvailBlock::stack_block_size(header.layout, header.avail.sz);
         let mut next = header.avail.next_block;
         let mut blocks = std::collections::HashSet::new();
         while next != 0 {
             if !blocks.insert(next) {
                 return Err(corrupt(format!("avail stack loops at {next}")));
             }
-            let mut f = &self.f;
-            f.seek(SeekFrom::Start(next))?;
-            let capacity = AvailBlock::stack_block_capacity(header.layout, header.avail.sz);
-            let block = AvailBlock::from_reader(header.layout, next, capacity, &mut f)?;
-            block.validate(
-                next,
-                capacity,
-                u64::from(header.block_sz),
-                header.next_block,
-            )?;
-            extents.push((
-                next,
-                u64::from(stack_block_size),
-                format!("avail block at {next}"),
-            ));
+            let (block, size) = self.read_stack_block(next)?;
+            extents.push((next, u64::from(size), format!("avail block at {next}")));
             for elem in &block.elems {
                 free(
                     &mut extents,
@@ -1390,22 +1376,46 @@ impl Gdbm {
         Ok(())
     }
 
-    // Pop the block at the top of the avail stack, merging its elements into the header avail
-    // table, then free the block itself. Mirrors pop_avail_block() in C GDBM's falloc.c.
-    fn pop_avail_block(&mut self) -> Result<()> {
-        let layout = self.header.layout;
-        let offset = self.header.avail.next_block;
-        let size = AvailBlock::stack_block_size(layout, self.header.avail.sz);
+    // Read and validate the avail stack block at `offset`, returning it and its size in bytes.
+    // The block must lie wholly within allocated space after the header block: C GDBM checks
+    // neither, but the block's own extent is freed when it is popped, so a misplaced block would
+    // put the header (or space beyond the database) on the free list.
+    fn read_stack_block(&self, offset: u64) -> Result<(AvailBlock, u32)> {
+        let header = &self.header;
+        let layout = header.layout;
+        let size = AvailBlock::stack_block_size(layout, header.avail.sz);
 
-        self.f.seek(SeekFrom::Start(offset))?;
-        let capacity = AvailBlock::stack_block_capacity(layout, self.header.avail.sz);
-        let block = AvailBlock::from_reader(layout, offset, capacity, &mut self.f)?;
+        if offset < u64::from(header.block_sz)
+            || offset
+                .checked_add(u64::from(size))
+                .is_none_or(|end| end > header.next_block)
+        {
+            return Err(Error::BadAvailBlock {
+                offset,
+                size,
+                next_block: header.next_block,
+            });
+        }
+
+        let mut f = &self.f;
+        f.seek(SeekFrom::Start(offset))?;
+        let capacity = AvailBlock::stack_block_capacity(layout, header.avail.sz);
+        let block = AvailBlock::from_reader(layout, offset, capacity, &mut f)?;
         block.validate(
             offset,
             capacity,
-            u64::from(self.header.block_sz),
-            self.header.next_block,
+            u64::from(header.block_sz),
+            header.next_block,
         )?;
+
+        Ok((block, size))
+    }
+
+    // Pop the block at the top of the avail stack, merging its elements into the header avail
+    // table, then free the block itself. Mirrors pop_avail_block() in C GDBM's falloc.c.
+    fn pop_avail_block(&mut self) -> Result<()> {
+        let offset = self.header.avail.next_block;
+        let (block, size) = self.read_stack_block(offset)?;
 
         // Unlink the block before merging, so that any push below links to the remainder of
         // the stack. (C GDBM unlinks afterwards, leaking blocks pushed while merging.)

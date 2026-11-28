@@ -391,6 +391,36 @@ fn corrupt_header_avail_size() {
     assert!(corrupt_and_get(avail_ofs, &[0xff; 4]).is_err());
 }
 
+// An avail stack block must lie wholly within [block_sz, next_block): popping one that does not
+// would add the header, or space beyond the database, to the free list.
+#[test]
+fn pop_rejects_misplaced_stack_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    let mut db = create(&path);
+    db.insert("key", "value").unwrap();
+    db.sync().unwrap();
+
+    let next_block = db.header.next_block;
+    for offset in [
+        8,
+        u64::from(db.header.block_sz) - 1,
+        next_block - 8,
+        next_block,
+    ] {
+        db.header.avail.next_block = offset;
+        assert!(
+            matches!(
+                db.pop_avail_block(),
+                Err(crate::Error::BadAvailBlock { .. })
+            ),
+            "offset {offset}"
+        );
+        assert!(db.header.avail.elems.is_empty(), "offset {offset}");
+        assert!(db.verify().is_err(), "offset {offset}");
+    }
+}
+
 // Databases with 32-bit offsets cannot grow past what C GDBM's 32-bit (signed) off_t can address;
 // offsets beyond that were silently truncated when written.
 #[test]
