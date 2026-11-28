@@ -310,7 +310,7 @@ impl Gdbm {
         if !dir.validate(
             u64::from(header.block_sz),
             header.next_block,
-            header.block_sz,
+            header.bucket_sz,
         ) {
             return Err(Error::BadDirectory {
                 offset: header.dir_ofs,

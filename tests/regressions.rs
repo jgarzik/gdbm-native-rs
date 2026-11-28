@@ -340,3 +340,27 @@ fn avail_stack_block_inside_header_is_rejected() {
         assert_eq!(std::fs::read(&path).unwrap(), expected);
     }
 }
+
+#[test]
+// Bug: opening checked that each directory entry's bucket fits below next_block using the block
+// size, not the header's bucket size, so a bucket of a larger bucket size could extend past the
+// end of the database and only fail when read.
+fn directory_entries_are_checked_against_bucket_size() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    create(&path, false).close().unwrap();
+    let file = std::fs::read(&path).unwrap();
+    // the only bucket is the last block of the database
+    assert_eq!(u64_at(&file, NEXT_BLOCK), 3 * 512);
+    assert_eq!(u64_at(&file, u64_at(&file, DIR_OFS)), 2 * 512);
+
+    let bucket_sz = 1024u32;
+    let elems = (bucket_sz - BUCKET_ELEMS as u32) / ELEM_SIZE as u32;
+    patch(&path, BUCKET_SZ, &bucket_sz.to_le_bytes());
+    patch(&path, BUCKET_ELEMS_FIELD, &elems.to_le_bytes());
+    let result = OpenOptions::new().open(&path);
+    assert!(
+        matches!(result, Err(Error::BadDirectory { .. })),
+        "{result:?}"
+    );
+}
